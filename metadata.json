@@ -1,0 +1,6 @@
+{
+  "name": "Suncrest Royale",
+  "description": "Mobile-first cross-platform 3D online battle royale built with Three.js, Rapier physics, and authoritative WebSocket multiplayer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

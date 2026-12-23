@@ -1,0 +1,171 @@
+import type { InventoryItemKind, WeaponId, WorldItem } from './types.ts';
+import { AMMO_CATALOG, INITIAL_WEAPON_SPAWNS, WEAPON_CATALOG } from './weapons.ts';
+import { getGroundHeightAt } from './worldConfig.ts';
+
+export interface ItemMetadata {
+  kind: InventoryItemKind;
+  name: string;
+  shortLabel: string;
+  description: string;
+  healAmount: number;
+  staminaAmount: number;
+  colorHex: string;
+  maxStack: number;
+  isWeapon?: boolean;
+  isAmmo?: boolean;
+  ammoAmount?: number;
+}
+
+export const MAX_INVENTORY_SLOTS = 8;
+export const ITEM_PICKUP_RADIUS = 2.6;
+
+export function isWeaponItem(kind: InventoryItemKind): kind is WeaponId {
+  return kind in WEAPON_CATALOG;
+}
+
+export function isAmmoItem(kind: InventoryItemKind): kind is keyof typeof AMMO_CATALOG {
+  return kind in AMMO_CATALOG;
+}
+
+const WEAPON_META_ENTRIES = Object.values(WEAPON_CATALOG).reduce(
+  (acc, w) => {
+    acc[w.id] = {
+      kind: w.id,
+      name: w.name,
+      shortLabel: w.shortName,
+      description: `${w.category.toUpperCase()} · ${w.magSize} mag · ${AMMO_CATALOG[w.ammoKind].shortLabel}`,
+      healAmount: 0,
+      staminaAmount: 0,
+      colorHex: w.accentHex,
+      maxStack: 1,
+      isWeapon: true,
+    };
+    return acc;
+  },
+  {} as Record<WeaponId, ItemMetadata>
+);
+
+const AMMO_META_ENTRIES = Object.values(AMMO_CATALOG).reduce(
+  (acc, a) => {
+    acc[a.kind] = {
+      kind: a.kind,
+      name: a.name,
+      shortLabel: a.shortLabel,
+      description: `Reserve ammo (+${a.pickupAmount} rds)`,
+      healAmount: 0,
+      staminaAmount: 0,
+      colorHex: a.colorHex,
+      maxStack: a.maxReserve,
+      isAmmo: true,
+      ammoAmount: a.pickupAmount,
+    };
+    return acc;
+  },
+  {} as Record<keyof typeof AMMO_CATALOG, ItemMetadata>
+);
+
+export const ITEM_CATALOG: Record<InventoryItemKind, ItemMetadata> = {
+  bandage: {
+    kind: 'bandage',
+    name: 'Field Bandage',
+    shortLabel: 'Bandage',
+    description: 'Restores +15 Health',
+    healAmount: 15,
+    staminaAmount: 0,
+    colorHex: '#F8FAFC',
+    maxStack: 10,
+  },
+  first_aid: {
+    kind: 'first_aid',
+    name: 'First Aid Kit',
+    shortLabel: 'Medkit',
+    description: 'Restores +50 Health',
+    healAmount: 50,
+    staminaAmount: 15,
+    colorHex: '#EF4444',
+    maxStack: 3,
+  },
+  energy_drink: {
+    kind: 'energy_drink',
+    name: 'Electrolyte Boost',
+    shortLabel: 'Boost',
+    description: 'Restores +55 Stamina & +10 Health',
+    healAmount: 10,
+    staminaAmount: 55,
+    colorHex: '#38BDF8',
+    maxStack: 6,
+  },
+  field_ration: {
+    kind: 'field_ration',
+    name: 'Field Ration',
+    shortLabel: 'Ration',
+    description: 'Restores +25 Health & +30 Stamina',
+    healAmount: 25,
+    staminaAmount: 30,
+    colorHex: '#D97706',
+    maxStack: 5,
+  },
+  armor_plate: {
+    kind: 'armor_plate',
+    name: 'Ballistic Plate',
+    shortLabel: 'Plate',
+    description: 'Test utility plating item',
+    healAmount: 0,
+    staminaAmount: 0,
+    colorHex: '#64748B',
+    maxStack: 4,
+  },
+  utility_flare: {
+    kind: 'utility_flare',
+    name: 'Signal Flare',
+    shortLabel: 'Flare',
+    description: 'Test supply signal canister',
+    healAmount: 0,
+    staminaAmount: 0,
+    colorHex: '#F59E0B',
+    maxStack: 4,
+  },
+  ...AMMO_META_ENTRIES,
+  ...WEAPON_META_ENTRIES,
+};
+
+export function createInitialWorldItems(): WorldItem[] {
+  const spawns: Array<{ id: string; kind: InventoryItemKind; x: number; z: number; yOffset?: number }> = [
+    // Survival & utility supplies
+    { id: 'item_1', kind: 'first_aid', x: -3.2, z: 2.0 },
+    { id: 'item_2', kind: 'bandage', x: 3.6, z: 2.4 },
+    { id: 'item_3', kind: 'energy_drink', x: 2.8, z: -3.8 },
+    { id: 'item_4', kind: 'field_ration', x: -6.2, z: -3.2 },
+    { id: 'item_5', kind: 'armor_plate', x: -10.5, z: -5.0 },
+    { id: 'item_6', kind: 'utility_flare', x: 11.2, z: -7.5 },
+    { id: 'item_7', kind: 'first_aid', x: -22.5, z: -14.5, yOffset: 0.18 },
+    { id: 'item_8', kind: 'energy_drink', x: -20.5, z: -13.2, yOffset: 0.18 },
+    { id: 'item_9', kind: 'first_aid', x: -1.5, z: -25.0, yOffset: 2.2 },
+    { id: 'item_10', kind: 'bandage', x: 8.5, z: 8.5 },
+    // Ammo boxes around weapons
+    { id: 'ammo_1', kind: 'ammo_556', x: -1.6, z: 1.5 },
+    { id: 'ammo_2', kind: 'ammo_9mm', x: 1.6, z: 1.5 },
+    { id: 'ammo_3', kind: 'ammo_12g', x: -4.8, z: -0.7 },
+    { id: 'ammo_4', kind: 'ammo_762', x: 4.8, z: -0.7 },
+    { id: 'ammo_5', kind: 'ammo_556', x: -21.0, z: -12.8, yOffset: 0.18 },
+    { id: 'ammo_6', kind: 'ammo_762', x: 1.2, z: -25.2, yOffset: 2.2 },
+    // Fictional weapon pickups across all 4 categories
+    ...INITIAL_WEAPON_SPAWNS.map((w) => ({
+      id: w.id,
+      kind: w.weaponId as InventoryItemKind,
+      x: w.x,
+      z: w.z,
+      yOffset: w.yOffset,
+    })),
+  ];
+
+  return spawns.map((s) => ({
+    id: s.id,
+    kind: s.kind,
+    position: {
+      x: s.x,
+      y: getGroundHeightAt(s.x, s.z) + (s.yOffset ?? 0),
+      z: s.z,
+    },
+  }));
+}

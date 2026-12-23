@@ -1,0 +1,248 @@
+import React from 'react';
+import { X } from 'lucide-react';
+import type {
+  BotConfig,
+  BotDifficulty,
+  BotTeamMode,
+  ControlScheme,
+  GraphicsQuality,
+  PerspectiveMode,
+} from '../../shared/types.ts';
+
+interface SettingsPauseModalProps {
+  open: boolean;
+  graphicsQuality: GraphicsQuality;
+  onGraphicsChange: (q: GraphicsQuality) => void;
+  perspective: PerspectiveMode;
+  onPerspectiveChange: (p: PerspectiveMode) => void;
+  controlScheme: ControlScheme;
+  onControlSchemeChange: (c: ControlScheme) => void;
+  sensitivity: number;
+  onSensitivityChange: (val: number) => void;
+  volume: number;
+  onVolumeChange: (val: number) => void;
+  botConfig: BotConfig;
+  onBotConfigChange: (config: BotConfig) => void;
+  onResume: () => void;
+  onLeaveWorld: () => void;
+}
+
+export const SettingsPauseModal: React.FC<SettingsPauseModalProps> = ({
+  open,
+  graphicsQuality,
+  onGraphicsChange,
+  perspective,
+  onPerspectiveChange,
+  controlScheme,
+  onControlSchemeChange,
+  sensitivity,
+  onSensitivityChange,
+  volume,
+  onVolumeChange,
+  botConfig,
+  onBotConfigChange,
+  onResume,
+  onLeaveWorld,
+}) => {
+  if (!open) return null;
+
+  return (
+    <div className="fixed inset-0 z-30 flex items-center justify-center p-4 bg-black/70 pointer-events-auto">
+      <div className="w-full max-w-md rounded-2xl bg-[#111820] border border-white/15 p-4 sm:p-5 flex flex-col gap-3 shadow-2xl max-h-[92vh] overflow-y-auto">
+        <div className="flex items-center justify-between">
+          <h2 className="font-display text-2xl font-bold text-slate-50 tracking-wide">
+            Match Settings
+          </h2>
+          <button
+            type="button"
+            onClick={onResume}
+            aria-label="Close settings"
+            className="min-w-[44px] min-h-[44px] rounded-lg bg-[#19222d] hover:bg-[#222e3c] flex items-center justify-center text-slate-200 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Graphics Quality */}
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-medium text-slate-300">Graphics Quality</span>
+          <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-[#0b1015] border border-white/10">
+            {(['low', 'medium', 'high'] as GraphicsQuality[]).map((q) => (
+              <button
+                key={q}
+                type="button"
+                onClick={() => onGraphicsChange(q)}
+                className={`min-h-[36px] rounded-md text-xs font-semibold capitalize transition-colors cursor-pointer ${
+                  graphicsQuality === q
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Camera Perspective & Controls */}
+        <div className="grid grid-cols-2 gap-3">
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-slate-300">Camera</span>
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0b1015] border border-white/10">
+              {(['tpp', 'fpp'] as PerspectiveMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => onPerspectiveChange(mode)}
+                  className={`min-h-[36px] rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    perspective === mode
+                      ? 'bg-slate-200 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {mode.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-slate-300">Controls</span>
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0b1015] border border-white/10">
+              {(
+                [
+                  { id: 'auto', label: 'Auto' },
+                  { id: 'touch', label: 'Touch' },
+                  { id: 'desktop', label: 'PC' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onControlSchemeChange(item.id)}
+                  className={`min-h-[36px] rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                    controlScheme === item.id
+                      ? 'bg-slate-200 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* AI Bot Controls */}
+        <div className="flex flex-col gap-2 pt-0.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-300">AI Opponents</span>
+            <span className="font-mono-tabular text-amber-400">{botConfig.count} Bots</span>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="10"
+            step="1"
+            value={botConfig.count}
+            onChange={(e) =>
+              onBotConfigChange({ ...botConfig, count: parseInt(e.target.value, 10) })
+            }
+            className="w-full accent-amber-500 cursor-pointer"
+          />
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0b1015] border border-white/10">
+              {(['easy', 'normal', 'hard'] as BotDifficulty[]).map((difficulty) => (
+                <button
+                  key={difficulty}
+                  type="button"
+                  onClick={() => onBotConfigChange({ ...botConfig, difficulty })}
+                  className={`min-h-[34px] rounded-md text-[11px] font-semibold capitalize transition-colors cursor-pointer ${
+                    botConfig.difficulty === difficulty
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {difficulty}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0b1015] border border-white/10">
+              {(
+                [
+                  { id: 'ffa', label: 'Free For All' },
+                  { id: 'squads', label: 'Squads' },
+                ] as Array<{ id: BotTeamMode; label: string }>
+              ).map((mode) => (
+                <button
+                  key={mode.id}
+                  type="button"
+                  onClick={() => onBotConfigChange({ ...botConfig, teamMode: mode.id })}
+                  className={`min-h-[34px] rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                    botConfig.teamMode === mode.id
+                      ? 'bg-sky-400 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {mode.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Look Sensitivity */}
+        <label className="flex flex-col gap-1">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-300">Look Sensitivity</span>
+            <span className="font-mono-tabular text-amber-400">{sensitivity.toFixed(1)}x</span>
+          </div>
+          <input
+            type="range"
+            min="0.4"
+            max="2.2"
+            step="0.1"
+            value={sensitivity}
+            onChange={(e) => onSensitivityChange(parseFloat(e.target.value))}
+            className="w-full accent-amber-500 cursor-pointer"
+          />
+        </label>
+
+        {/* Master Volume */}
+        <label className="flex flex-col gap-1">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-300">Master Volume</span>
+            <span className="font-mono-tabular text-amber-400">{Math.round(volume * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.05"
+            value={volume}
+            onChange={(e) => onVolumeChange(parseFloat(e.target.value))}
+            className="w-full accent-amber-500 cursor-pointer"
+          />
+        </label>
+
+        {/* Actions */}
+        <div className="grid grid-cols-2 gap-2.5 pt-1">
+          <button
+            type="button"
+            onClick={onLeaveWorld}
+            className="min-h-[42px] rounded-lg bg-[#1d2733] hover:bg-[#273444] text-slate-200 text-sm font-medium transition-colors cursor-pointer"
+          >
+            Leave World
+          </button>
+          <button
+            type="button"
+            onClick={onResume}
+            className="min-h-[42px] rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold transition-colors cursor-pointer"
+          >
+            Resume
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
