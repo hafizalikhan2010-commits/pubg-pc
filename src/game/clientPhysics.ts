@@ -6,7 +6,8 @@ import {
   stepCharacterActor,
   type CharacterPhysicsActor,
 } from '../../shared/characterController.ts';
-import type { NetPlayerState, PlayerInputPacket, Vec3 } from '../../shared/types.ts';
+import { stepAirbornePhysics } from '../../shared/flightSystem.ts';
+import type { FlightPhase, NetPlayerState, PlayerInputPacket, Vec3 } from '../../shared/types.ts';
 import { PLAYER_PHYSICS, WORLD_CONFIG } from '../../shared/worldConfig.ts';
 
 interface PendingInput {
@@ -27,6 +28,10 @@ export class ClientPhysicsWorld {
   public grounded = true;
   public crouching = false;
   public sprinting = false;
+  public flightPhase: FlightPhase = 'ground';
+  public parachuteOpen = 0;
+  public altitudeAGL = 0;
+  public airVel: Vec3 = { x: 0, y: 0, z: 0 };
   private visualOffset: Vec3 = { x: 0, y: 0, z: 0 };
 
   public async init(): Promise<void> {
@@ -70,6 +75,54 @@ export class ClientPhysicsWorld {
     this.world.step();
   }
 
+  public syncToPosition(pos: Vec3, phase: FlightPhase): void {
+    this.flightPhase = phase;
+    this.prevPosition = { ...pos };
+    this.predictedPosition = { ...pos };
+    this.renderPosition = { ...pos };
+    this.visualOffset = { x: 0, y: 0, z: 0 };
+    this.grounded = phase === 'ground' || phase === 'landing';
+  }
+
+  public stepAirborneLocal(input: PlayerInputPacket): { autoDeployed: boolean; landed: boolean } {
+    if (this.flightPhase !== 'freefall' && this.flightPhase !== 'parachute') {
+      return { autoDeployed: false, landed: false };
+    }
+    this.prevPosition = { ...this.predictedPosition };
+    this.pendingInputs.push({ input });
+    if (this.pendingInputs.length > 90) {
+      this.pendingInputs.shift();
+    }
+
+    const res = stepAirbornePhysics(
+      this.flightPhase,
+      this.predictedPosition,
+      this.airVel,
+      this.parachuteOpen,
+      input,
+      input.dt
+    );
+    this.flightPhase = res.phase;
+    this.predictedPosition = res.position;
+    this.predictedVelocity = res.velocity;
+    this.airVel = res.velocity;
+    this.parachuteOpen = res.parachuteOpen;
+    this.altitudeAGL = res.altitudeAGL;
+    this.grounded = res.landed;
+    this.sprinting = false;
+    this.crouching = false;
+
+    if (res.landed) {
+      this.spawnLocalPlayer({
+        x: res.position.x,
+        y: res.position.y + 0.05,
+        z: res.position.z,
+      });
+      this.flightPhase = 'landing';
+    }
+    return { autoDeployed: res.autoDeployed, landed: res.landed };
+  }
+
   public stepLocalPrediction(input: PlayerInputPacket): void {
     if (!this.world || !this.localActor) return;
     this.prevPosition = { ...this.predictedPosition };
@@ -109,10 +162,104 @@ export class ClientPhysicsWorld {
   public reconcileWithServer(serverState: NetPlayerState): void {
     if (!this.world || !this.localActor) return;
 
+    const serverPhase: FlightPhase = serverState.flightPhase ?? 'ground';
+    const prevPhase = this.flightPhase;
+
     // Discard acknowledged inputs
     this.pendingInputs = this.pendingInputs.filter(
       (p) => p.input.seq > serverState.lastProcessedSeq
     );
+
+    if (serverPhase === 'aircraft') {
+      this.flightPhase = 'aircraft';
+      this.parachuteOpen = 0;
+      this.altitudeAGL = serverState.altitudeAGL ?? 0;
+      this.airVel = { x: 0, y: 0, z: 0 };
+      this.pendingInputs = [];
+      this.syncToPosition(serverState.position, 'aircraft');
+      return;
+    }
+
+    if (serverPhase === 'freefall' || serverPhase === 'parachute') {
+      const phaseChanged =
+        prevPhase !== serverPhase && !(prevPhase === 'landing' && serverPhase === 'parachute');
+      const errorDist = Math.hypot(
+        serverState.position.x - this.predictedPosition.x,
+        serverState.position.y - this.predictedPosition.y,
+        serverState.position.z - this.predictedPosition.z
+      );
+
+      this.flightPhase = serverPhase;
+      this.parachuteOpen = Math.max(this.parachuteOpen, serverState.parachuteOpen ?? 0);
+      this.altitudeAGL = serverState.altitudeAGL ?? this.altitudeAGL;
+
+      if (phaseChanged || errorDist > 1.25) {
+        let pos = { ...serverState.position };
+        let vel = { ...(serverState.airVel ?? serverState.velocity) };
+        let open = serverState.parachuteOpen ?? 0;
+        let phase: FlightPhase = serverPhase;
+        let agl = serverState.altitudeAGL ?? 0;
+
+        for (const pending of this.pendingInputs) {
+          if (phase !== 'freefall' && phase !== 'parachute') break;
+          const res = stepAirbornePhysics(phase, pos, vel, open, pending.input, pending.input.dt);
+          phase = res.phase;
+          pos = res.position;
+          vel = res.velocity;
+          open = res.parachuteOpen;
+          agl = res.altitudeAGL;
+        }
+
+        const oldPos = { ...this.predictedPosition };
+        this.flightPhase = phase;
+        this.prevPosition = { ...pos };
+        this.predictedPosition = pos;
+        this.predictedVelocity = vel;
+        this.airVel = vel;
+        this.parachuteOpen = open;
+        this.altitudeAGL = agl;
+        this.grounded = phase === 'landing';
+
+        if (!phaseChanged && errorDist < 4.0) {
+          this.visualOffset.x = Math.max(-1.2, Math.min(1.2, oldPos.x - pos.x));
+          this.visualOffset.y = Math.max(-1.0, Math.min(1.0, oldPos.y - pos.y));
+          this.visualOffset.z = Math.max(-1.2, Math.min(1.2, oldPos.z - pos.z));
+        } else {
+          this.visualOffset = { x: 0, y: 0, z: 0 };
+        }
+      }
+      return;
+    }
+
+    if (serverPhase === 'landing') {
+      if (prevPhase !== 'landing') {
+        this.spawnLocalPlayer({
+          x: serverState.position.x,
+          y: serverState.position.y + 0.05,
+          z: serverState.position.z,
+        });
+      }
+      this.flightPhase = 'landing';
+      this.parachuteOpen = 0;
+      this.altitudeAGL = 0;
+      this.airVel = { x: 0, y: 0, z: 0 };
+      this.grounded = true;
+      return;
+    }
+
+    // Transitioning onto ground from airborne/landing -> cleanly place Rapier actor
+    if (prevPhase !== 'ground') {
+      this.spawnLocalPlayer({
+        x: serverState.position.x,
+        y: serverState.position.y + 0.05,
+        z: serverState.position.z,
+      });
+      this.flightPhase = 'ground';
+      this.parachuteOpen = 0;
+      this.altitudeAGL = 0;
+      this.airVel = { x: 0, y: 0, z: 0 };
+      return;
+    }
 
     const dx = serverState.position.x - this.predictedPosition.x;
     const dy = serverState.position.y - this.predictedPosition.y;

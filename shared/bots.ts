@@ -13,69 +13,93 @@ export interface BotDifficultyProfile {
   reactionMinSec: number;
   reactionMaxSec: number;
   aimErrorDeg: number;
+  firstShotMissDeg: number;
   turnSpeedRadPerSec: number;
   visionRange: number;
+  visionFovDeg: number;
+  hearingRange: number;
   decisionIntervalSec: number;
   strafeChance: number;
   burstMinSec: number;
   burstMaxSec: number;
   burstCooldownMinSec: number;
   burstCooldownMaxSec: number;
+  fireCadenceScale: number;
+  damageMult: number;
   healThresholdHp: number;
   lootScanRadius: number;
 }
 
+/**
+ * Balanced AI difficulty profiles designed so human players have realistic reaction windows,
+ * clear flanking opportunities (forward vision cone instead of 360° ESP), and fair TTK.
+ */
 export const BOT_DIFFICULTY_PROFILES: Record<BotDifficulty, BotDifficultyProfile> = {
   easy: {
     id: 'easy',
     label: 'Easy',
-    reactionMinSec: 0.68,
-    reactionMaxSec: 1.08,
-    aimErrorDeg: 6.8,
-    turnSpeedRadPerSec: 3.4,
-    visionRange: 28,
+    reactionMinSec: 0.95,
+    reactionMaxSec: 1.5,
+    aimErrorDeg: 9.0,
+    firstShotMissDeg: 11.5,
+    turnSpeedRadPerSec: 2.8,
+    visionRange: 34,
+    visionFovDeg: 115,
+    hearingRange: 48,
     decisionIntervalSec: 0.28,
     strafeChance: 0.25,
     burstMinSec: 0.22,
-    burstMaxSec: 0.4,
-    burstCooldownMinSec: 0.72,
-    burstCooldownMaxSec: 1.15,
+    burstMaxSec: 0.36,
+    burstCooldownMinSec: 1.15,
+    burstCooldownMaxSec: 1.75,
+    fireCadenceScale: 1.9,
+    damageMult: 0.45,
     healThresholdHp: 35,
-    lootScanRadius: 20,
+    lootScanRadius: 28,
   },
   normal: {
     id: 'normal',
     label: 'Normal',
-    reactionMinSec: 0.36,
-    reactionMaxSec: 0.66,
-    aimErrorDeg: 3.6,
-    turnSpeedRadPerSec: 5.0,
-    visionRange: 38,
+    reactionMinSec: 0.62,
+    reactionMaxSec: 1.05,
+    aimErrorDeg: 5.6,
+    firstShotMissDeg: 7.5,
+    turnSpeedRadPerSec: 4.0,
+    visionRange: 44,
+    visionFovDeg: 130,
+    hearingRange: 64,
     decisionIntervalSec: 0.2,
-    strafeChance: 0.55,
-    burstMinSec: 0.34,
-    burstMaxSec: 0.6,
-    burstCooldownMinSec: 0.42,
-    burstCooldownMaxSec: 0.72,
+    strafeChance: 0.52,
+    burstMinSec: 0.28,
+    burstMaxSec: 0.46,
+    burstCooldownMinSec: 0.85,
+    burstCooldownMaxSec: 1.35,
+    fireCadenceScale: 1.45,
+    damageMult: 0.65,
     healThresholdHp: 45,
-    lootScanRadius: 25,
+    lootScanRadius: 34,
   },
   hard: {
     id: 'hard',
     label: 'Hard',
-    reactionMinSec: 0.18,
-    reactionMaxSec: 0.36,
-    aimErrorDeg: 1.65,
-    turnSpeedRadPerSec: 7.2,
-    visionRange: 48,
+    reactionMinSec: 0.34,
+    reactionMaxSec: 0.62,
+    aimErrorDeg: 3.1,
+    firstShotMissDeg: 4.5,
+    turnSpeedRadPerSec: 5.6,
+    visionRange: 54,
+    visionFovDeg: 145,
+    hearingRange: 80,
     decisionIntervalSec: 0.14,
-    strafeChance: 0.82,
-    burstMinSec: 0.45,
-    burstMaxSec: 0.8,
-    burstCooldownMinSec: 0.26,
-    burstCooldownMaxSec: 0.48,
+    strafeChance: 0.72,
+    burstMinSec: 0.36,
+    burstMaxSec: 0.56,
+    burstCooldownMinSec: 0.55,
+    burstCooldownMaxSec: 0.95,
+    fireCadenceScale: 1.15,
+    damageMult: 0.82,
     healThresholdHp: 58,
-    lootScanRadius: 30,
+    lootScanRadius: 40,
   },
 };
 
@@ -215,7 +239,14 @@ export const BOT_SPAWN_SLOTS: Array<{ x: number; z: number; yaw: number }> = [
 ];
 
 /**
- * Open-ground patrol & rotation waypoints for AI exploration across Suncrest Outpost.
+ * Named outdoor POI plazas & road intersections that bots use for meaningful long-range rotation.
+ */
+export const BOT_POI_CENTERS: Array<{ x: number; z: number; name: string }> = MAP_LOCATIONS.map(
+  (l) => ({ x: l.x, z: l.z, name: l.name })
+);
+
+/**
+ * Open-ground patrol & rotation waypoints for AI exploration across Suncrest Island.
  */
 export const BOT_PATROL_WAYPOINTS: Array<{ x: number; z: number }> = [
   // Central Crossroad (Phase 1-4 staging & shelter)
@@ -235,6 +266,15 @@ export const BOT_PATROL_WAYPOINTS: Array<{ x: number; z: number }> = [
   { x: -14, z: 24 },
   { x: 16, z: -24 },
   { x: -8, z: -28 },
+  // Open-world highway connector nodes between POIs
+  { x: -45, z: -24 },
+  { x: -4, z: 36 },
+  { x: 42, z: 18 },
+  { x: 56, z: -48 },
+  { x: 8, z: -85 },
+  { x: 64, z: 62 },
+  { x: -64, z: 32 },
+  { x: -12, z: 148 },
   // Open-world regional plazas across all 9 named locations
   ...MAP_LOCATIONS.filter((l) => l.id !== 'crossroad').map((l) => ({ x: l.x, z: l.z })),
   // Accessible building interior & doorway approach waypoints

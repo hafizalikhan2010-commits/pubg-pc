@@ -65,6 +65,13 @@ const INITIAL_TELEMETRY: HudTelemetry = {
   mapEntities: [],
   damageFlash: false,
   coords: { x: 0, y: 1, z: 5 },
+  flightPhase: 'ground',
+  altitudeAGL: 0,
+  airSpeedMs: 0,
+  aircraft: null,
+  canJumpAircraft: false,
+  canDeployParachute: false,
+  jumpersOnPlane: 0,
 };
 
 export default function App() {
@@ -83,7 +90,7 @@ export default function App() {
 
   const [callsign, setCallsign] = useState('Survivor');
   const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>(
-    detectedPlatform === 'android' ? 'medium' : 'high'
+    detectedPlatform === 'android' ? 'high' : 'ultra'
   );
   const [perspective, setPerspective] = useState<PerspectiveMode>('tpp');
   const [controlScheme, setControlScheme] = useState<ControlScheme>('auto');
@@ -329,6 +336,19 @@ export default function App() {
     engineRef.current?.respawn();
   }, []);
 
+  const handleJumpAircraft = useCallback(() => {
+    engineRef.current?.jumpFromAircraft();
+  }, []);
+
+  const handleDeployParachute = useCallback(() => {
+    engineRef.current?.deployParachute();
+  }, []);
+
+  const handleStartDrop = useCallback((routeIndex: number) => {
+    setSettingsOpen(false);
+    engineRef.current?.startAircraftDrop(routeIndex);
+  }, []);
+
   const handleRequestPointerLock = useCallback(() => {
     if (!useTouchOverlay) {
       engineRef.current?.input.requestPointerLock();
@@ -391,6 +411,8 @@ export default function App() {
           onSwitchWeaponSlot={handleSwitchWeaponSlot}
           onReload={handleReload}
           onToggleFireMode={handleToggleFireMode}
+          onJumpAircraft={handleJumpAircraft}
+          onDeployParachute={handleDeployParachute}
         />
       )}
 
@@ -436,6 +458,7 @@ export default function App() {
         onWeatherChange={handleWeatherChange}
         autoCycle={autoCycle}
         onAutoCycleChange={handleAutoCycleChange}
+        onStartDrop={handleStartDrop}
         onResume={handleResume}
         onLeaveWorld={handleLeaveWorld}
       />

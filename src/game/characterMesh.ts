@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { CharacterAppearance, WeaponId } from '../../shared/types.ts';
+import type { CharacterAppearance, FlightPhase, WeaponId } from '../../shared/types.ts';
 import { createWeaponModel, type WeaponModel } from './weaponMeshes.ts';
 
 export interface CharacterCombatAnimState {
@@ -9,6 +9,9 @@ export interface CharacterCombatAnimState {
   reloadProgress: number;
   equipProgress: number;
   recoilKick: number;
+  flightPhase?: FlightPhase;
+  steerX?: number;
+  steerZ?: number;
 }
 
 export interface CharacterRig {
@@ -40,7 +43,8 @@ export interface CharacterRig {
  */
 export function createCharacterRig(
   accentHex: string,
-  appearance?: CharacterAppearance
+  appearance?: CharacterAppearance,
+  fabricBump?: THREE.Texture
 ): CharacterRig {
   const root = new THREE.Group();
   const bodyPivot = new THREE.Group();
@@ -61,19 +65,23 @@ export function createCharacterRig(
   const matFatigues = trackMat(
     new THREE.MeshStandardMaterial({
       color: appearance?.fatigues ?? 0x3b443b,
-      roughness: 0.88,
-      metalness: 0.04,
+      bumpMap: fabricBump,
+      bumpScale: fabricBump ? 0.035 : 0,
+      roughness: 0.9,
+      metalness: 0.03,
     })
   );
   const matVest = trackMat(
     new THREE.MeshStandardMaterial({
       color: appearance?.vest ?? 0x262b30,
+      bumpMap: fabricBump,
+      bumpScale: fabricBump ? 0.025 : 0,
       roughness: 0.62,
-      metalness: 0.18,
+      metalness: 0.2,
     })
   );
   const matBoots = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x1b1d20, roughness: 0.5, metalness: 0.15 })
+    new THREE.MeshStandardMaterial({ color: 0x1b1d20, roughness: 0.46, metalness: 0.18 })
   );
   const matSkin = trackMat(
     new THREE.MeshStandardMaterial({ color: 0xc99c7c, roughness: 0.72, metalness: 0.02 })
@@ -81,12 +89,12 @@ export function createCharacterRig(
   const matHelmet = trackMat(
     new THREE.MeshStandardMaterial({
       color: appearance?.helmet ?? 0x333b42,
-      roughness: 0.34,
-      metalness: 0.52,
+      roughness: 0.32,
+      metalness: 0.56,
     })
   );
   const matVisor = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x101820, roughness: 0.12, metalness: 0.88 })
+    new THREE.MeshStandardMaterial({ color: 0x101820, roughness: 0.1, metalness: 0.92 })
   );
   const matAccent = trackMat(
     new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.45, metalness: 0.25 })
@@ -241,6 +249,85 @@ export function createCharacterRig(
       idleTime += dt;
       if (actionTimer > 0) {
         actionTimer = Math.max(0, actionTimer - dt);
+      }
+
+      const flightPhase = combat?.flightPhase ?? 'ground';
+      const steerX = combat?.steerX ?? 0;
+      const steerZ = combat?.steerZ ?? 0;
+
+      // Contact shadow only visible near terrain/surface
+      contactShadow.visible = flightPhase === 'ground' || flightPhase === 'landing';
+
+      if (flightPhase === 'aircraft') {
+        // Seated/braced tactical crouch ready at rear ramp
+        bodyPivot.position.y = THREE.MathUtils.damp(bodyPivot.position.y, -0.22, 10, dt);
+        bodyPivot.rotation.x = THREE.MathUtils.damp(bodyPivot.rotation.x, 0, 10, dt);
+        bodyPivot.rotation.z = THREE.MathUtils.damp(bodyPivot.rotation.z, 0, 10, dt);
+        torsoGroup.rotation.x = THREE.MathUtils.damp(torsoGroup.rotation.x, -0.18, 10, dt);
+        leftLeg.rotation.x = THREE.MathUtils.damp(leftLeg.rotation.x, 0.45, 10, dt);
+        rightLeg.rotation.x = THREE.MathUtils.damp(rightLeg.rotation.x, 0.35, 10, dt);
+        leftArm.rotation.x = THREE.MathUtils.damp(leftArm.rotation.x, 0.35, 10, dt);
+        rightArm.rotation.x = THREE.MathUtils.damp(rightArm.rotation.x, 0.35, 10, dt);
+        leftArm.rotation.z = THREE.MathUtils.damp(leftArm.rotation.z, 0.15, 10, dt);
+        rightArm.rotation.z = THREE.MathUtils.damp(rightArm.rotation.z, -0.15, 10, dt);
+        weaponMount.visible = false;
+        return;
+      }
+
+      if (flightPhase === 'freefall') {
+        // Belly-to-earth arched skydive pose with dynamic steer bank & dive pitch
+        const targetPitch = steerZ > 0.25 ? -1.38 : -1.12;
+        const targetRoll = -steerX * 0.36;
+        bodyPivot.position.y = THREE.MathUtils.damp(bodyPivot.position.y, 0.72, 8, dt);
+        bodyPivot.rotation.x = THREE.MathUtils.damp(bodyPivot.rotation.x, targetPitch, 7, dt);
+        bodyPivot.rotation.z = THREE.MathUtils.damp(bodyPivot.rotation.z, targetRoll, 7, dt);
+        torsoGroup.rotation.x = THREE.MathUtils.damp(torsoGroup.rotation.x, 0.18, 8, dt);
+        headGroup.rotation.x = THREE.MathUtils.damp(headGroup.rotation.x, 0.65, 8, dt);
+        const flutter = Math.sin(idleTime * 16) * 0.08;
+        leftLeg.rotation.x = THREE.MathUtils.damp(leftLeg.rotation.x, 0.55 + flutter, 8, dt);
+        rightLeg.rotation.x = THREE.MathUtils.damp(rightLeg.rotation.x, 0.52 - flutter, 8, dt);
+        leftArm.rotation.x = THREE.MathUtils.damp(leftArm.rotation.x, -0.45 + flutter, 8, dt);
+        rightArm.rotation.x = THREE.MathUtils.damp(rightArm.rotation.x, -0.45 - flutter, 8, dt);
+        leftArm.rotation.z = THREE.MathUtils.damp(leftArm.rotation.z, -0.95, 8, dt);
+        rightArm.rotation.z = THREE.MathUtils.damp(rightArm.rotation.z, 0.95, 8, dt);
+        weaponMount.visible = false;
+        return;
+      }
+
+      if (flightPhase === 'parachute') {
+        // Suspended upright gripping overhead canopy risers with bent legs
+        const sway = Math.sin(idleTime * 3.1) * 0.04;
+        bodyPivot.position.y = THREE.MathUtils.damp(bodyPivot.position.y, 0.08, 8, dt);
+        bodyPivot.rotation.x = THREE.MathUtils.damp(bodyPivot.rotation.x, -steerZ * 0.18 + sway, 6, dt);
+        bodyPivot.rotation.z = THREE.MathUtils.damp(bodyPivot.rotation.z, -steerX * 0.24, 6, dt);
+        torsoGroup.rotation.x = THREE.MathUtils.damp(torsoGroup.rotation.x, 0.06, 8, dt);
+        headGroup.rotation.x = THREE.MathUtils.clamp(pitch * 0.45, -0.45, 0.45);
+        leftLeg.rotation.x = THREE.MathUtils.damp(leftLeg.rotation.x, 0.48 + sway, 8, dt);
+        rightLeg.rotation.x = THREE.MathUtils.damp(rightLeg.rotation.x, 0.34 - sway, 8, dt);
+        leftArm.rotation.x = THREE.MathUtils.damp(leftArm.rotation.x, 2.55 + Math.max(0, steerX) * 0.2, 8, dt);
+        rightArm.rotation.x = THREE.MathUtils.damp(rightArm.rotation.x, 2.55 + Math.max(0, -steerX) * 0.2, 8, dt);
+        leftArm.rotation.z = THREE.MathUtils.damp(leftArm.rotation.z, 0.28, 8, dt);
+        rightArm.rotation.z = THREE.MathUtils.damp(rightArm.rotation.z, -0.28, 8, dt);
+        weaponMount.visible = false;
+        return;
+      }
+
+      // Reset body rotations when returning to landing/ground
+      bodyPivot.rotation.x = THREE.MathUtils.damp(bodyPivot.rotation.x, 0, 12, dt);
+      bodyPivot.rotation.z = THREE.MathUtils.damp(bodyPivot.rotation.z, 0, 12, dt);
+      leftArm.rotation.z = THREE.MathUtils.damp(leftArm.rotation.z, 0, 12, dt);
+      rightArm.rotation.z = THREE.MathUtils.damp(rightArm.rotation.z, 0, 12, dt);
+      weaponMount.visible = true;
+
+      if (flightPhase === 'landing') {
+        // Knee-bend roll/impact crouch absorption
+        bodyPivot.position.y = THREE.MathUtils.damp(bodyPivot.position.y, -0.38, 16, dt);
+        torsoGroup.rotation.x = THREE.MathUtils.damp(torsoGroup.rotation.x, -0.45, 16, dt);
+        leftLeg.rotation.x = THREE.MathUtils.damp(leftLeg.rotation.x, 0.65, 16, dt);
+        rightLeg.rotation.x = THREE.MathUtils.damp(rightLeg.rotation.x, -0.42, 16, dt);
+        leftArm.rotation.x = THREE.MathUtils.damp(leftArm.rotation.x, 0.72, 16, dt);
+        rightArm.rotation.x = THREE.MathUtils.damp(rightArm.rotation.x, 0.72, 16, dt);
+        return;
       }
 
       const targetCrouch = crouching ? 1 : 0;

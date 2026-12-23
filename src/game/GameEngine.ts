@@ -1,12 +1,20 @@
 import * as THREE from 'three';
 import { DEFAULT_BOT_CONFIG } from '../../shared/bots.ts';
+import {
+  FLIGHT_CONFIG,
+  createInitialAircraftState,
+  getAircraftInteriorWorldPos,
+  sampleAircraftState,
+} from '../../shared/flightSystem.ts';
 import { GRAPHICS_PRESETS } from '../../shared/graphicsPresets.ts';
 import { ITEM_PICKUP_RADIUS } from '../../shared/items.ts';
 import { getNearestLocation } from '../../shared/mapLocations.ts';
 import type {
+  AircraftState,
   BotConfig,
   EliminationEvent,
   EquippedWeaponState,
+  FlightPhase,
   GraphicsQuality,
   HitConfirmEvent,
   InventoryItem,
@@ -23,7 +31,8 @@ import type {
   WorldItem,
 } from '../../shared/types.ts';
 import { WEAPON_CATALOG } from '../../shared/weapons.ts';
-import { PLAYER_PHYSICS, WORLD_DOORS } from '../../shared/worldConfig.ts';
+import { PLAYER_PHYSICS, WORLD_DOORS, getGroundHeightAt } from '../../shared/worldConfig.ts';
+import { createAircraftMesh, type AircraftMesh } from './aircraftMesh.ts';
 import { ProceduralAudio } from './audio.ts';
 import { createCharacterRig, type CharacterRig } from './characterMesh.ts';
 import { ClientPhysicsWorld } from './clientPhysics.ts';
@@ -31,6 +40,7 @@ import { CombatEffects } from './combatEffects.ts';
 import { InputManager } from './inputManager.ts';
 import { createWorldMaterials, type WorldMaterials } from './materials.ts';
 import { NetworkClient, type ConnectionStatus } from './networkClient.ts';
+import { createParachuteMesh, type ParachuteMesh } from './parachuteMesh.ts';
 import { RangeTargetsRenderer } from './rangeTargetsMesh.ts';
 import { createProceduralTextures, type ProceduralTextureSet } from './textures.ts';
 import { createWeaponModel, type WeaponModel } from './weaponMeshes.ts';
@@ -39,7 +49,7 @@ import { WorldItemsRenderer } from './worldItemsMesh.ts';
 
 export interface HudHitFeedback {
   id: number;
-  kind: 'body' | 'head';
+  kind: 'body' | 'head' | 'arm' | 'leg';
   damage: number;
   eliminated: boolean;
   targetLabel?: string;
@@ -92,6 +102,13 @@ export interface HudTelemetry {
   }>;
   damageFlash: boolean;
   coords: { x: number; y: number; z: number };
+  flightPhase: FlightPhase;
+  altitudeAGL: number;
+  airSpeedMs: number;
+  aircraft: AircraftState | null;
+  canJumpAircraft: boolean;
+  canDeployParachute: boolean;
+  jumpersOnPlane: number;
 }
 
 interface RemotePlayerVisual {
@@ -103,6 +120,7 @@ interface RemotePlayerVisual {
   labelTag: string;
   alive: boolean;
   rig: CharacterRig;
+  parachute: ParachuteMesh;
   nameSprite: THREE.Sprite;
   nameMat: THREE.SpriteMaterial;
   nameTex: THREE.CanvasTexture;
@@ -120,6 +138,8 @@ interface RemotePlayerVisual {
   weaponId: WeaponId | null;
   recoilKick: number;
   horizontalSpeed: number;
+  flightPhase: FlightPhase;
+  parachuteOpen: number;
 }
 
 const _camDesired = new THREE.Vector3();
@@ -208,6 +228,10 @@ export class GameEngine {
   public readonly audio = new ProceduralAudio();
 
   private localRig: CharacterRig | null = null;
+  private localParachute: ParachuteMesh | null = null;
+  private aircraftMesh: AircraftMesh;
+  private aircraftState: AircraftState = createInitialAircraftState(0);
+  private lastFlightPhase: FlightPhase = 'ground';
   private localPlayerId: string | null = null;
   private remotePlayers = new Map<string, RemotePlayerVisual>();
   private worldItems: WorldItem[] = [];
@@ -278,6 +302,8 @@ export class GameEngine {
   private fpsFrames = 0;
   private fpsAccum = 0;
   private currentFps = 60;
+  private adaptiveDprScale = 1.0;
+  private adaptiveCheckAccum = 0;
   private hudThrottleAccum = 0;
   private connectionStatus: ConnectionStatus = 'disconnected';
   private pingMs = 0;
@@ -331,18 +357,22 @@ export class GameEngine {
     this.scene.add(this.camera);
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.textures = createProceduralTextures(maxAniso);
+    this.textures = createProceduralTextures(maxAniso, preset.textureSize);
     this.materials = createWorldMaterials(this.textures);
     this.world = buildTestEnvironment(
       this.scene,
       this.renderer,
       this.materials,
+      this.textures.cloudMap,
       preset,
       this.isSoftwareGl
     );
     this.worldItemsRenderer = new WorldItemsRenderer(this.scene);
     this.rangeTargetsRenderer = new RangeTargetsRenderer(this.scene);
     this.combatEffects = new CombatEffects(this.scene);
+    this.aircraftMesh = createAircraftMesh(this.textures.metalBump);
+    this.aircraftMesh.group.visible = false;
+    this.scene.add(this.aircraftMesh.group);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -364,13 +394,15 @@ export class GameEngine {
         this.connectionStatus = status;
         this.emitTelemetry();
       },
-      onWelcome: (playerId, players, worldItems, targets, botConfig, openDoorIds) => {
+      onWelcome: (playerId, players, worldItems, targets, botConfig, openDoorIds, aircraft) => {
         this.botConfig = botConfig;
+        if (aircraft) this.aircraftState = aircraft;
         this.syncOpenDoors(openDoorIds ?? []);
         this.handleWelcome(playerId, players, worldItems, targets);
       },
-      onSnapshot: (players, worldItems, targets, _serverTime, botConfig, openDoorIds) => {
+      onSnapshot: (players, worldItems, targets, _serverTime, botConfig, openDoorIds, aircraft) => {
         this.botConfig = botConfig;
+        if (aircraft) this.aircraftState = aircraft;
         this.syncOpenDoors(openDoorIds ?? []);
         this.handleSnapshot(players, worldItems, targets);
       },
@@ -451,10 +483,16 @@ export class GameEngine {
     this.worldItems = [];
     this.worldItemsRenderer.sync([]);
     this.syncViewmodelWeapon(null);
+    this.aircraftMesh.group.visible = false;
+    this.audio.setFlightAudio('ground', 0, 0);
     if (this.localRig) {
       this.scene.remove(this.localRig.root);
       this.localRig.dispose();
       this.localRig = null;
+    }
+    if (this.localParachute) {
+      this.localParachute.dispose();
+      this.localParachute = null;
     }
     for (const id of Array.from(this.remotePlayers.keys())) {
       this.removeRemotePlayer(id);
@@ -543,8 +581,34 @@ export class GameEngine {
     this.network.sendRespawn();
   }
 
+  public jumpFromAircraft(): void {
+    if (this.paused || this.health <= 0) return;
+    if (this.physics.flightPhase !== 'aircraft') return;
+    if (!this.aircraftState.active || this.aircraftState.progress < FLIGHT_CONFIG.canJumpStartProgress) return;
+    this.audio.playJump();
+    this.network.sendJumpAircraft();
+  }
+
+  public deployParachute(): void {
+    if (this.paused || this.health <= 0) return;
+    if (this.physics.flightPhase !== 'freefall') return;
+    if (this.physics.altitudeAGL < FLIGHT_CONFIG.manualDeployMinAGL) return;
+    this.audio.playParachuteOpen();
+    this.physics.flightPhase = 'parachute';
+    this.physics.parachuteOpen = Math.max(this.physics.parachuteOpen, 0.05);
+    this.network.sendDeployParachute();
+  }
+
+  public startAircraftDrop(routeIndex?: number): void {
+    this.audio.playUiClick();
+    this.paused = false;
+    this.network.sendStartDrop(routeIndex);
+    this.emitTelemetry();
+  }
+
   public setGraphicsQuality(quality: GraphicsQuality): void {
     this.graphicsQuality = quality;
+    this.adaptiveDprScale = 1.0;
     const preset = GRAPHICS_PRESETS[quality];
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, preset.maxPixelRatio)
@@ -632,6 +696,10 @@ export class GameEngine {
       this.localRig.dispose();
       this.localRig = null;
     }
+    if (this.localParachute) {
+      this.localParachute.dispose();
+      this.localParachute = null;
+    }
     for (const id of Array.from(this.remotePlayers.keys())) {
       this.removeRemotePlayer(id);
     }
@@ -639,8 +707,10 @@ export class GameEngine {
     for (const p of players) {
       if (p.id === playerId) {
         this.applyLocalAuthoritativeState(p, true);
-        this.input.setYawPitch(p.yaw, -0.06);
-        this.localRig = createCharacterRig(p.accentColor);
+        this.input.setYawPitch(p.yaw, p.flightPhase === 'aircraft' ? -0.22 : -0.06);
+        this.localRig = createCharacterRig(p.accentColor, p.appearance, this.textures.fabricBump);
+        this.localParachute = createParachuteMesh();
+        this.localRig.root.add(this.localParachute.group);
         this.localRig.root.position.set(p.position.x, p.position.y, p.position.z);
         this.localRig.root.rotation.y = p.yaw;
         this.localRig.setEquippedWeapon(this.getActiveWeapon()?.weaponId ?? null);
@@ -677,8 +747,22 @@ export class GameEngine {
 
     if (forceSpawn || (wasDead && nowAlive)) {
       this.physics.spawnLocalPlayer(p.position);
+      this.physics.flightPhase = p.flightPhase ?? 'ground';
+      this.physics.parachuteOpen = p.parachuteOpen ?? 0;
+      this.physics.altitudeAGL = p.altitudeAGL ?? 0;
+      this.physics.airVel = p.airVel ?? { x: 0, y: 0, z: 0 };
+      this.lastFlightPhase = this.physics.flightPhase;
     } else {
+      const prevPhase = this.physics.flightPhase;
       this.physics.reconcileWithServer(p);
+      if (prevPhase === 'freefall' && this.physics.flightPhase === 'parachute') {
+        this.audio.playParachuteOpen();
+      } else if (
+        (prevPhase === 'freefall' || prevPhase === 'parachute') &&
+        this.physics.flightPhase === 'landing'
+      ) {
+        this.audio.playHeavyLand();
+      }
     }
   }
 
@@ -751,7 +835,9 @@ export class GameEngine {
     const alive = p.health > 0;
     let remote = this.remotePlayers.get(p.id);
     if (!remote) {
-      const rig = createCharacterRig(p.accentColor, p.appearance);
+      const rig = createCharacterRig(p.accentColor, p.appearance, this.textures.fabricBump);
+      const parachute = createParachuteMesh();
+      rig.root.add(parachute.group);
       rig.setEquippedWeapon(weaponId);
       const nameplate = createNameplateSprite(p.callsign, p.accentColor, labelTag || undefined);
       rig.root.add(nameplate.sprite);
@@ -769,6 +855,7 @@ export class GameEngine {
         labelTag,
         alive,
         rig,
+        parachute,
         nameSprite: nameplate.sprite,
         nameMat: nameplate.material,
         nameTex: nameplate.texture,
@@ -786,6 +873,8 @@ export class GameEngine {
         weaponId,
         recoilKick: 0,
         horizontalSpeed: Math.hypot(p.velocity.x, p.velocity.z),
+        flightPhase: p.flightPhase ?? 'ground',
+        parachuteOpen: p.parachuteOpen ?? 0,
       };
       this.remotePlayers.set(p.id, remote);
     } else {
@@ -801,7 +890,9 @@ export class GameEngine {
       remote.weaponId = weaponId;
       remote.teamId = p.teamId;
       remote.alive = alive;
-      remote.rig.root.visible = alive;
+      remote.flightPhase = p.flightPhase ?? 'ground';
+      remote.parachuteOpen = p.parachuteOpen ?? 0;
+      remote.rig.root.visible = alive && remote.flightPhase !== 'aircraft';
       remote.rig.setEquippedWeapon(weaponId);
       remote.horizontalSpeed = Math.hypot(p.velocity.x, p.velocity.z);
 
@@ -829,6 +920,7 @@ export class GameEngine {
     this.scene.remove(remote.rig.root);
     remote.nameMat.dispose();
     remote.nameTex.dispose();
+    remote.parachute.dispose();
     remote.rig.dispose();
     this.remotePlayers.delete(playerId);
   }
@@ -897,6 +989,25 @@ export class GameEngine {
       this.currentFps = Math.round(this.fpsFrames / this.fpsAccum);
       this.fpsFrames = 0;
       this.fpsAccum = 0;
+    }
+
+    // Gentle adaptive resolution scaling on hardware GPUs to keep mobile frame pacing smooth
+    if (this.isSoftwareGl || this.mode !== 'playing') return;
+    this.adaptiveCheckAccum += rawDt;
+    if (this.adaptiveCheckAccum >= 2.0) {
+      this.adaptiveCheckAccum = 0;
+      const preset = GRAPHICS_PRESETS[this.graphicsQuality];
+      const baseDpr = Math.min(window.devicePixelRatio || 1, preset.maxPixelRatio);
+      let nextScale = this.adaptiveDprScale;
+      if (this.currentFps < 26 && nextScale > 0.72) {
+        nextScale = Math.max(0.72, nextScale - 0.14);
+      } else if (this.currentFps >= 48 && nextScale < 1.0) {
+        nextScale = Math.min(1.0, nextScale + 0.08);
+      }
+      if (Math.abs(nextScale - this.adaptiveDprScale) >= 0.04) {
+        this.adaptiveDprScale = nextScale;
+        this.renderer.setPixelRatio(Math.max(0.7, baseDpr * nextScale));
+      }
     }
   }
 
@@ -992,8 +1103,30 @@ export class GameEngine {
   private updateGameplay(dt: number): void {
     const snap = this.input.sample();
     const dead = this.health <= 0;
+
+    // Smoothly extrapolate aircraft position every render frame so glide motion stays 60+ fps
+    if (this.aircraftState.active) {
+      this.aircraftState = sampleAircraftState(
+        this.aircraftState.route,
+        this.aircraftState.elapsedSec + dt,
+        true
+      );
+      if (this.aircraftState.progress >= 1) {
+        this.aircraftState = { ...this.aircraftState, active: false };
+      }
+    }
+    this.aircraftMesh.update(dt, this.aircraftState);
+
+    const phase = this.physics.flightPhase;
+    // Trigger jump/deploy with Spacebar when airborne
     if (snap.jump && !this.paused && !dead) {
-      this.pendingJumpLatch = true;
+      if (phase === 'aircraft') {
+        this.jumpFromAircraft();
+      } else if (phase === 'freefall') {
+        this.deployParachute();
+      } else if (phase === 'ground') {
+        this.pendingJumpLatch = true;
+      }
     }
 
     // Decay recoil & bloom smoothly
@@ -1001,9 +1134,10 @@ export class GameEngine {
     this.localRecoilBloom = THREE.MathUtils.damp(this.localRecoilBloom, 0, 6.5, dt);
     this.localShotCooldown = Math.max(0, this.localShotCooldown - dt);
 
-    const sprintAllowed = !this.paused && !dead && snap.sprint && this.stamina > 2;
-    this.walkingFlag = !this.paused && !dead && snap.walk;
-    this.aimingFlag = !this.paused && !dead && snap.ads;
+    const isGround = phase === 'ground';
+    const sprintAllowed = isGround && !this.paused && !dead && snap.sprint && this.stamina > 2;
+    this.walkingFlag = isGround && !this.paused && !dead && snap.walk;
+    this.aimingFlag = isGround && !this.paused && !dead && snap.ads;
 
     if (this.localPlayerId) {
       // Fixed 60Hz physics accumulator decouples movement from variable frame rate (30/60/90/120/144Hz)
@@ -1041,14 +1175,34 @@ export class GameEngine {
                 walk: snap.walk,
                 jump: useJump,
                 crouch: snap.crouch,
-                ads: snap.ads,
+                ads: this.aimingFlag,
                 perspective: snap.perspective,
               };
 
-        if (stepInput.jump && this.physics.grounded && !this.physics.crouching) {
-          this.audio.playJump();
+        if (this.physics.flightPhase === 'aircraft') {
+          const cabinPos = getAircraftInteriorWorldPos(this.aircraftState);
+          this.physics.syncToPosition(cabinPos, 'aircraft');
+          this.physics.altitudeAGL = Math.max(0, cabinPos.y - getGroundHeightAt(cabinPos.x, cabinPos.z));
+        } else if (
+          this.physics.flightPhase === 'freefall' ||
+          this.physics.flightPhase === 'parachute'
+        ) {
+          const airRes = this.physics.stepAirborneLocal(stepInput);
+          if (airRes.autoDeployed) {
+            this.audio.playParachuteOpen();
+          }
+          if (airRes.landed) {
+            this.audio.playHeavyLand();
+          }
+        } else if (this.physics.flightPhase === 'landing') {
+          // Wait briefly for knee-bend impact animation while server transitions to ground
+        } else {
+          if (stepInput.jump && this.physics.grounded && !this.physics.crouching) {
+            this.audio.playJump();
+          }
+          this.physics.stepLocalPrediction(stepInput);
         }
-        this.physics.stepLocalPrediction(stepInput);
+
         this.network.sendInput(stepInput);
         this.physicsAccum -= this.FIXED_DT;
         physicsStepped = true;
@@ -1056,11 +1210,23 @@ export class GameEngine {
 
       // Single interpolated render position shared identically by character mesh & camera
       const alpha = this.physicsAccum / this.FIXED_DT;
-      const renderPos = this.physics.computeRenderPosition(alpha, dt);
+      const renderPos =
+        this.physics.flightPhase === 'aircraft'
+          ? getAircraftInteriorWorldPos(this.aircraftState)
+          : this.physics.computeRenderPosition(alpha, dt);
 
-      // Weapon Firing Logic (Auto / Semi / Burst)
+      const curPhase = this.physics.flightPhase;
       const activeWeapon = this.getActiveWeapon();
-      if (!this.paused && !dead && activeWeapon && !this.isReloading && this.equipProgress >= 0.99) {
+
+      // Weapon Firing Logic (ground combat only)
+      if (
+        curPhase === 'ground' &&
+        !this.paused &&
+        !dead &&
+        activeWeapon &&
+        !this.isReloading &&
+        this.equipProgress >= 0.99
+      ) {
         const spec = WEAPON_CATALOG[activeWeapon.weaponId];
         if (activeWeapon.fireMode === 'auto') {
           if (snap.fireHeld && this.localShotCooldown <= 0) {
@@ -1080,14 +1246,13 @@ export class GameEngine {
             }
           }
         } else {
-          // Semi-auto / bolt / pump
           if (snap.fireJustPressed && this.localShotCooldown <= 0) {
             this.tryFireWeapon(activeWeapon, snap.yaw, snap.pitch, snap.ads);
           }
         }
       }
 
-      if (physicsStepped && !this.wasGrounded && this.physics.grounded) {
+      if (curPhase === 'ground' && physicsStepped && !this.wasGrounded && this.physics.grounded) {
         this.audio.playLand();
       }
       if (physicsStepped) {
@@ -1095,7 +1260,21 @@ export class GameEngine {
       }
 
       const hSpeed = Math.hypot(this.physics.predictedVelocity.x, this.physics.predictedVelocity.z);
-      if (this.physics.grounded && hSpeed > 1.2) {
+      const totalAirSpeed = Math.hypot(
+        this.physics.airVel.x,
+        this.physics.airVel.y,
+        this.physics.airVel.z
+      );
+
+      // Update continuous turboprop engine drone / high-altitude wind rush audio
+      this.audio.setFlightAudio(
+        curPhase,
+        this.physics.altitudeAGL,
+        curPhase === 'aircraft' ? this.aircraftState.route.speed : totalAirSpeed
+      );
+      this.lastFlightPhase = curPhase;
+
+      if (curPhase === 'ground' && this.physics.grounded && hSpeed > 1.2) {
         this.stepAccum += dt * (this.physics.sprinting ? 3.1 : 2.1);
         if (this.stepAccum >= 1) {
           this.stepAccum -= 1;
@@ -1106,7 +1285,7 @@ export class GameEngine {
       }
 
       // Compute dynamic crosshair spread pixels for UI feedback
-      if (activeWeapon) {
+      if (curPhase === 'ground' && activeWeapon) {
         const spec = WEAPON_CATALOG[activeWeapon.weaponId];
         const moveRatio = Math.min(1, hSpeed / 5.4);
         const deg =
@@ -1121,7 +1300,8 @@ export class GameEngine {
       if (this.localRig) {
         this.localRig.root.position.set(renderPos.x, renderPos.y, renderPos.z);
         this.localRig.root.rotation.y = snap.yaw;
-        this.localRig.setFppLocalHidden(this.tppBlend < 0.15);
+        this.localRig.root.visible = curPhase !== 'aircraft';
+        this.localRig.setFppLocalHidden(this.tppBlend < 0.15 && curPhase === 'ground');
         this.localRig.updateAnimation(
           dt,
           hSpeed,
@@ -1135,17 +1315,43 @@ export class GameEngine {
             reloadProgress: this.reloadProgress,
             equipProgress: this.equipProgress,
             recoilKick: this.vmRecoil,
+            flightPhase: curPhase,
+            steerX: snap.moveX,
+            steerZ: snap.moveZ,
           }
         );
       }
 
-      this.updateNearbyItem();
-      this.updateNearbyDoor();
+      if (this.localParachute) {
+        this.localParachute.setState(
+          dt,
+          curPhase === 'parachute' ? this.physics.parachuteOpen : 0,
+          snap.moveX,
+          snap.moveZ
+        );
+      }
+
+      if (curPhase === 'ground') {
+        this.updateNearbyItem();
+        this.updateNearbyDoor();
+      } else {
+        this.nearbyItem = null;
+        this.nearbyDoor = null;
+      }
+
       this.worldItemsRenderer.update(dt, this.nearbyItem?.id ?? null, renderPos);
       this.rangeTargetsRenderer.update(dt);
       this.combatEffects.update(dt);
-      this.updatePlayerCamera(dt, renderPos, snap.yaw, snap.pitch, this.aimingFlag, snap.perspective);
-      this.updateFppViewmodel(dt, hSpeed, this.aimingFlag);
+      this.updatePlayerCamera(
+        dt,
+        renderPos,
+        snap.yaw,
+        snap.pitch,
+        this.aimingFlag,
+        snap.perspective,
+        curPhase
+      );
+      this.updateFppViewmodel(dt, hSpeed, this.aimingFlag, curPhase);
     } else {
       this.updateLobbyCamera(dt);
     }
@@ -1163,6 +1369,7 @@ export class GameEngine {
 
       remote.rig.root.position.copy(remote.currentPos);
       remote.rig.root.rotation.y = remote.currentYaw;
+      remote.rig.root.visible = remote.alive && remote.flightPhase !== 'aircraft';
       remote.rig.updateAnimation(
         dt,
         remote.horizontalSpeed,
@@ -1176,7 +1383,14 @@ export class GameEngine {
           reloadProgress: remote.reloadProgress,
           equipProgress: remote.equipProgress,
           recoilKick: remote.recoilKick,
+          flightPhase: remote.flightPhase,
         }
+      );
+      remote.parachute.setState(
+        dt,
+        remote.flightPhase === 'parachute' ? remote.parachuteOpen : 0,
+        0,
+        0
       );
     }
 
@@ -1187,11 +1401,17 @@ export class GameEngine {
     }
   }
 
-  private updateFppViewmodel(dt: number, hSpeed: number, ads: boolean): void {
+  private updateFppViewmodel(
+    dt: number,
+    hSpeed: number,
+    ads: boolean,
+    phase: FlightPhase
+  ): void {
     const active = this.getActiveWeapon();
     const spec = active ? WEAPON_CATALOG[active.weaponId] : null;
     const isScoped = Boolean(ads && spec?.hasScope);
-    const showVm = this.tppBlend < 0.25 && Boolean(this.viewmodelMesh) && !isScoped;
+    const showVm =
+      phase === 'ground' && this.tppBlend < 0.25 && Boolean(this.viewmodelMesh) && !isScoped;
     this.viewmodelRoot.visible = showVm;
     if (!showVm || !active) return;
 
@@ -1229,10 +1449,118 @@ export class GameEngine {
     yaw: number,
     pitch: number,
     ads: boolean,
-    perspective: PerspectiveMode
+    perspective: PerspectiveMode,
+    phase: FlightPhase
   ): void {
     const isTpp = perspective === 'tpp';
     this.tppBlend = THREE.MathUtils.damp(this.tppBlend, isTpp ? 1 : 0, 16, dt);
+
+    const sinY = Math.sin(yaw);
+    const cosY = Math.cos(yaw);
+    const cosP = Math.cos(pitch);
+    const sinP = Math.sin(pitch);
+
+    const fwdX = -sinY * cosP;
+    const fwdY = sinP;
+    const fwdZ = -cosY * cosP;
+
+    const rightX = cosY;
+    const rightZ = -sinY;
+
+    // 1. AIRCRAFT CAMERA (FPP = inside cargo bay looking down open rear ramp; TPP = wide exterior chase)
+    if (phase === 'aircraft') {
+      const targetFov = isTpp ? 68 : 78;
+      this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 8, dt);
+      if (Math.abs(this.camera.fov - this.currentFov) > 0.05) {
+        this.camera.fov = this.currentFov;
+        this.camera.updateProjectionMatrix();
+      }
+
+      if (!isTpp) {
+        // Seated inside the cargo bay looking out the open rear ramp over Suncrest Island
+        const cabinEye = getAircraftInteriorWorldPos(this.aircraftState);
+        this.camera.position.set(cabinEye.x, cabinEye.y + 1.42, cabinEye.z);
+        _camLookTarget.set(
+          this.camera.position.x + fwdX * 40,
+          this.camera.position.y + fwdY * 40,
+          this.camera.position.z + fwdZ * 40
+        );
+        this.camera.lookAt(_camLookTarget);
+      } else {
+        // Wide exterior cinematic chase framing the C-48 Skyhawk and island terrain below
+        const ac = this.aircraftState.position;
+        const dist = 34;
+        _camDesired.set(
+          ac.x - fwdX * dist,
+          ac.y + 8 - fwdY * dist * 0.55,
+          ac.z - fwdZ * dist
+        );
+        this.smoothedCamPos.lerp(_camDesired, 1 - Math.exp(-8 * dt));
+        this.camera.position.copy(this.smoothedCamPos);
+        this.camera.lookAt(ac.x, ac.y + 1.2, ac.z);
+      }
+      this.camInitialized = false;
+      return;
+    }
+
+    // 2. FREEFALL CAMERA (dynamic high-speed FOV + wide dive chase framing)
+    if (phase === 'freefall') {
+      const targetFov = isTpp ? 84 : 88;
+      this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 8, dt);
+      if (Math.abs(this.camera.fov - this.currentFov) > 0.05) {
+        this.camera.fov = this.currentFov;
+        this.camera.updateProjectionMatrix();
+      }
+      const dist = isTpp ? 6.2 : 0.3;
+      _camShoulder.set(pos.x, pos.y + (isTpp ? 1.5 : 1.1), pos.z);
+      _camDesired.set(
+        _camShoulder.x - fwdX * dist,
+        _camShoulder.y - fwdY * dist + (isTpp ? 1.8 : 0),
+        _camShoulder.z - fwdZ * dist
+      );
+      this.smoothedCamPos.lerp(_camDesired, 1 - Math.exp(-12 * dt));
+      this.camera.position.copy(this.smoothedCamPos);
+      _camLookTarget.set(
+        _camShoulder.x + fwdX * 45,
+        _camShoulder.y + fwdY * 45,
+        _camShoulder.z + fwdZ * 45
+      );
+      this.camera.lookAt(_camLookTarget);
+      this.camInitialized = false;
+      return;
+    }
+
+    // 3. PARACHUTE CAMERA (elevated chase framing ram-air canopy + player + drop zone)
+    if (phase === 'parachute') {
+      const targetFov = isTpp ? 74 : 78;
+      this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 8, dt);
+      if (Math.abs(this.camera.fov - this.currentFov) > 0.05) {
+        this.camera.fov = this.currentFov;
+        this.camera.updateProjectionMatrix();
+      }
+      if (isTpp) {
+        const dist = 9.2;
+        _camShoulder.set(pos.x, pos.y + 3.1, pos.z);
+        _camDesired.set(
+          _camShoulder.x - fwdX * dist,
+          _camShoulder.y - fwdY * dist * 0.6 + 1.4,
+          _camShoulder.z - fwdZ * dist
+        );
+      } else {
+        _camShoulder.set(pos.x, pos.y + 1.58, pos.z);
+        _camDesired.copy(_camShoulder);
+      }
+      this.smoothedCamPos.lerp(_camDesired, 1 - Math.exp(-10 * dt));
+      this.camera.position.copy(this.smoothedCamPos);
+      _camLookTarget.set(
+        _camShoulder.x + fwdX * 40,
+        _camShoulder.y + fwdY * 40,
+        _camShoulder.z + fwdZ * 40
+      );
+      this.camera.lookAt(_camLookTarget);
+      this.camInitialized = false;
+      return;
+    }
 
     const active = this.getActiveWeapon();
     const spec = active ? WEAPON_CATALOG[active.weaponId] : null;
@@ -1260,18 +1588,6 @@ export class GameEngine {
     const eyeH = this.physics.crouching
       ? PLAYER_PHYSICS.eyeOffsetCrouch
       : PLAYER_PHYSICS.eyeOffsetStand;
-
-    const sinY = Math.sin(yaw);
-    const cosY = Math.cos(yaw);
-    const cosP = Math.cos(pitch);
-    const sinP = Math.sin(pitch);
-
-    const fwdX = -sinY * cosP;
-    const fwdY = sinP;
-    const fwdZ = -cosY * cosP;
-
-    const rightX = cosY;
-    const rightZ = -sinY;
 
     // Initialize camera follow height on spawn/teleport; smooth only Y gently to absorb stair/slope bumps
     const targetEyeY = pos.y + eyeH;
@@ -1411,6 +1727,26 @@ export class GameEngine {
         y: Math.round(pos.y),
         z: Math.round(pos.z),
       },
+      flightPhase: this.physics.flightPhase,
+      altitudeAGL: Math.round(this.physics.altitudeAGL),
+      airSpeedMs: Math.round(
+        this.physics.flightPhase === 'aircraft'
+          ? this.aircraftState.route.speed
+          : Math.hypot(this.physics.airVel.x, this.physics.airVel.y, this.physics.airVel.z)
+      ),
+      aircraft: this.aircraftState.active ? this.aircraftState : null,
+      canJumpAircraft:
+        this.physics.flightPhase === 'aircraft' &&
+        this.aircraftState.active &&
+        this.aircraftState.progress >= FLIGHT_CONFIG.canJumpStartProgress,
+      canDeployParachute:
+        this.physics.flightPhase === 'freefall' &&
+        this.physics.altitudeAGL >= FLIGHT_CONFIG.manualDeployMinAGL,
+      jumpersOnPlane:
+        (this.physics.flightPhase === 'aircraft' ? 1 : 0) +
+        Array.from(this.remotePlayers.values()).filter(
+          (r) => r.alive && r.flightPhase === 'aircraft'
+        ).length,
     });
   }
 
@@ -1444,6 +1780,8 @@ export class GameEngine {
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
     this.leaveMatch();
+    this.scene.remove(this.aircraftMesh.group);
+    this.aircraftMesh.dispose();
     this.combatEffects.dispose();
     this.rangeTargetsRenderer.dispose();
     this.worldItemsRenderer.dispose();

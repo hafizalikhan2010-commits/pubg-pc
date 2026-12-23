@@ -1,12 +1,16 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
+  COLLISION_GROUP_HITBOX,
+  COLLISION_GROUP_WORLD,
   createCharacterActor,
   createDoorColliders,
+  eulerYXToQuat,
+  makeInteractionGroups,
   populateStaticPhysicsWorld,
   stepCharacterActor,
   type CharacterPhysicsActor,
 } from '../shared/characterController.ts';
-import type { PlayerInputPacket, Vec3 } from '../shared/types.ts';
+import type { HitRegion, PlayerInputPacket, Vec3 } from '../shared/types.ts';
 import {
   RANGE_TARGET_DEFS,
   getRangeTargetBasePos,
@@ -20,18 +24,55 @@ export interface TargetColliderEntry {
   bodyRigidBody: RAPIER.RigidBody;
 }
 
+interface PlayerHitboxEntry {
+  playerId: string;
+  head: RAPIER.Collider;
+  torso: RAPIER.Collider;
+  leftArm: RAPIER.Collider;
+  rightArm: RAPIER.Collider;
+  leftLeg: RAPIER.Collider;
+  rightLeg: RAPIER.Collider;
+  all: RAPIER.Collider[];
+  handles: Set<number>;
+  crouching: boolean;
+}
+
 export type RayHitResult = {
   pos: Vec3;
   normal: Vec3;
   distance: number;
-  kind: 'world' | 'target_body' | 'target_head' | 'player_body' | 'player_head';
+  kind:
+    | 'world'
+    | 'target_body'
+    | 'target_head'
+    | 'player_body'
+    | 'player_head'
+    | 'player_arm'
+    | 'player_leg';
   entityId?: string;
+  region?: HitRegion;
 };
+
+// Local-space hitbox geometry matching characterMesh.ts proportions
+const STAND_HITBOX = {
+  head: { y: 1.62, r: 0.19 },
+  torso: { y: 1.15, hw: 0.24, hh: 0.29, hd: 0.15 },
+  arm: { x: 0.35, y: 1.15, hw: 0.1, hh: 0.25, hd: 0.1 },
+  leg: { x: 0.14, y: 0.43, hw: 0.105, hh: 0.43, hd: 0.13 },
+} as const;
+
+const CROUCH_HITBOX = {
+  head: { y: 1.16, r: 0.18 },
+  torso: { y: 0.8, hw: 0.24, hh: 0.23, hd: 0.16 },
+  arm: { x: 0.35, y: 0.8, hw: 0.1, hh: 0.21, hd: 0.11 },
+  leg: { x: 0.14, y: 0.3, hw: 0.11, hh: 0.3, hd: 0.14 },
+} as const;
 
 export class ServerPhysicsWorld {
   public world!: RAPIER.World;
   private actors = new Map<string, CharacterPhysicsActor>();
-  private playerHandleMap = new Map<number, string>();
+  private hitboxes = new Map<string, PlayerHitboxEntry>();
+  private hitboxHandleMap = new Map<number, { playerId: string; region: HitRegion }>();
   private targetEntries = new Map<string, TargetColliderEntry>();
   private targetHandleMap = new Map<number, { targetId: string; isHead: boolean }>();
   private doorColliders = new Map<string, RAPIER.Collider>();
@@ -60,6 +101,10 @@ export class ServerPhysicsWorld {
   }
 
   private createRangeTargetColliders(): void {
+    const targetGroups = makeInteractionGroups(
+      COLLISION_GROUP_WORLD,
+      COLLISION_GROUP_WORLD
+    );
     for (const def of RANGE_TARGET_DEFS) {
       const base = getRangeTargetBasePos(def);
       const cy = Math.cos(def.yaw * 0.5);
@@ -71,11 +116,15 @@ export class ServerPhysicsWorld {
       );
 
       // Torso target panel (0.62m wide x 0.90m tall centered at y=1.08m)
-      const bodyDesc = RAPIER.ColliderDesc.cuboid(0.31, 0.45, 0.14).setTranslation(0, 1.08, 0);
+      const bodyDesc = RAPIER.ColliderDesc.cuboid(0.31, 0.45, 0.14)
+        .setTranslation(0, 1.08, 0)
+        .setCollisionGroups(targetGroups);
       const bodyCollider = this.world.createCollider(bodyDesc, rb);
 
       // Head target plate (0.30m wide x 0.30m tall centered at y=1.68m)
-      const headDesc = RAPIER.ColliderDesc.cuboid(0.15, 0.15, 0.14).setTranslation(0, 1.68, 0);
+      const headDesc = RAPIER.ColliderDesc.cuboid(0.15, 0.15, 0.14)
+        .setTranslation(0, 1.68, 0)
+        .setCollisionGroups(targetGroups);
       const headCollider = this.world.createCollider(headDesc, rb);
 
       this.targetEntries.set(def.id, {
@@ -96,19 +145,135 @@ export class ServerPhysicsWorld {
     entry.headCollider.setEnabled(enabled);
   }
 
+  private createPlayerHitboxes(playerId: string, spawnPos: Vec3): PlayerHitboxEntry {
+    const hitboxGroups = makeInteractionGroups(COLLISION_GROUP_HITBOX, 0x0000);
+    const makeBox = (hw: number, hh: number, hd: number) =>
+      this.world.createCollider(
+        RAPIER.ColliderDesc.cuboid(hw, hh, hd)
+          .setSensor(true)
+          .setCollisionGroups(hitboxGroups)
+      );
+    const head = this.world.createCollider(
+      RAPIER.ColliderDesc.ball(STAND_HITBOX.head.r)
+        .setSensor(true)
+        .setCollisionGroups(hitboxGroups)
+    );
+    const torso = makeBox(STAND_HITBOX.torso.hw, STAND_HITBOX.torso.hh, STAND_HITBOX.torso.hd);
+    const leftArm = makeBox(STAND_HITBOX.arm.hw, STAND_HITBOX.arm.hh, STAND_HITBOX.arm.hd);
+    const rightArm = makeBox(STAND_HITBOX.arm.hw, STAND_HITBOX.arm.hh, STAND_HITBOX.arm.hd);
+    const leftLeg = makeBox(STAND_HITBOX.leg.hw, STAND_HITBOX.leg.hh, STAND_HITBOX.leg.hd);
+    const rightLeg = makeBox(STAND_HITBOX.leg.hw, STAND_HITBOX.leg.hh, STAND_HITBOX.leg.hd);
+
+    const all = [head, torso, leftArm, rightArm, leftLeg, rightLeg];
+    const handles = new Set<number>();
+    const mapRegion = (col: RAPIER.Collider, region: HitRegion) => {
+      handles.add(col.handle);
+      this.hitboxHandleMap.set(col.handle, { playerId, region });
+    };
+    mapRegion(head, 'head');
+    mapRegion(torso, 'torso');
+    mapRegion(leftArm, 'arm');
+    mapRegion(rightArm, 'arm');
+    mapRegion(leftLeg, 'leg');
+    mapRegion(rightLeg, 'leg');
+
+    const entry: PlayerHitboxEntry = {
+      playerId,
+      head,
+      torso,
+      leftArm,
+      rightArm,
+      leftLeg,
+      rightLeg,
+      all,
+      handles,
+      crouching: false,
+    };
+    this.hitboxes.set(playerId, entry);
+    this.syncHitboxEntry(entry, spawnPos, 0, false);
+    return entry;
+  }
+
+  private syncHitboxEntry(
+    entry: PlayerHitboxEntry,
+    feetPos: Vec3,
+    yaw: number,
+    crouching: boolean
+  ): void {
+    const spec = crouching ? CROUCH_HITBOX : STAND_HITBOX;
+    if (entry.crouching !== crouching) {
+      entry.crouching = crouching;
+      entry.head.setRadius(spec.head.r);
+      entry.torso.setHalfExtents({ x: spec.torso.hw, y: spec.torso.hh, z: spec.torso.hd });
+      entry.leftArm.setHalfExtents({ x: spec.arm.hw, y: spec.arm.hh, z: spec.arm.hd });
+      entry.rightArm.setHalfExtents({ x: spec.arm.hw, y: spec.arm.hh, z: spec.arm.hd });
+      entry.leftLeg.setHalfExtents({ x: spec.leg.hw, y: spec.leg.hh, z: spec.leg.hd });
+      entry.rightLeg.setHalfExtents({ x: spec.leg.hw, y: spec.leg.hh, z: spec.leg.hd });
+    }
+
+    const rot = eulerYXToQuat(yaw, 0);
+    const rightX = Math.cos(yaw);
+    const rightZ = -Math.sin(yaw);
+
+    entry.head.setTranslation({ x: feetPos.x, y: feetPos.y + spec.head.y, z: feetPos.z });
+    entry.torso.setTranslation({ x: feetPos.x, y: feetPos.y + spec.torso.y, z: feetPos.z });
+    entry.torso.setRotation(rot);
+
+    entry.leftArm.setTranslation({
+      x: feetPos.x - rightX * spec.arm.x,
+      y: feetPos.y + spec.arm.y,
+      z: feetPos.z - rightZ * spec.arm.x,
+    });
+    entry.leftArm.setRotation(rot);
+
+    entry.rightArm.setTranslation({
+      x: feetPos.x + rightX * spec.arm.x,
+      y: feetPos.y + spec.arm.y,
+      z: feetPos.z + rightZ * spec.arm.x,
+    });
+    entry.rightArm.setRotation(rot);
+
+    entry.leftLeg.setTranslation({
+      x: feetPos.x - rightX * spec.leg.x,
+      y: feetPos.y + spec.leg.y,
+      z: feetPos.z - rightZ * spec.leg.x,
+    });
+    entry.leftLeg.setRotation(rot);
+
+    entry.rightLeg.setTranslation({
+      x: feetPos.x + rightX * spec.leg.x,
+      y: feetPos.y + spec.leg.y,
+      z: feetPos.z + rightZ * spec.leg.x,
+    });
+    entry.rightLeg.setRotation(rot);
+  }
+
+  public syncPlayerHitboxes(playerId: string, feetPos: Vec3, yaw: number, crouching: boolean): void {
+    const entry = this.hitboxes.get(playerId);
+    if (!entry) return;
+    this.syncHitboxEntry(entry, feetPos, yaw, crouching);
+  }
+
   public addPlayer(playerId: string, spawnPos: Vec3): CharacterPhysicsActor {
     this.removePlayer(playerId);
     const actor = createCharacterActor(RAPIER, this.world, spawnPos);
     this.actors.set(playerId, actor);
-    this.playerHandleMap.set(actor.collider.handle, playerId);
+    this.createPlayerHitboxes(playerId, spawnPos);
     this.world.step();
     return actor;
   }
 
   public removePlayer(playerId: string): void {
+    const hitbox = this.hitboxes.get(playerId);
+    if (hitbox) {
+      for (const col of hitbox.all) {
+        this.hitboxHandleMap.delete(col.handle);
+        this.world.removeCollider(col, false);
+      }
+      this.hitboxes.delete(playerId);
+    }
     const actor = this.actors.get(playerId);
     if (!actor) return;
-    this.playerHandleMap.delete(actor.collider.handle);
     this.world.removeCharacterController(actor.controller);
     this.world.removeRigidBody(actor.rigidBody);
     this.actors.delete(playerId);
@@ -116,8 +281,15 @@ export class ServerPhysicsWorld {
 
   public setPlayerColliderEnabled(playerId: string, enabled: boolean): void {
     const actor = this.actors.get(playerId);
-    if (!actor) return;
-    actor.collider.setEnabled(enabled);
+    if (actor) {
+      actor.collider.setEnabled(enabled);
+    }
+    const hitbox = this.hitboxes.get(playerId);
+    if (hitbox) {
+      for (const col of hitbox.all) {
+        col.setEnabled(enabled);
+      }
+    }
   }
 
   public stepPlayer(
@@ -134,13 +306,15 @@ export class ServerPhysicsWorld {
   } | null {
     const actor = this.actors.get(playerId);
     if (!actor) return null;
-    return stepCharacterActor(RAPIER, this.world, actor, input, dt);
+    const res = stepCharacterActor(RAPIER, this.world, actor, input, dt);
+    this.syncPlayerHitboxes(playerId, res.position, input.yaw, res.crouching);
+    return res;
   }
 
   /**
-   * Authoritative line-of-sight bullet raycast against terrain, buildings, walls, rocks,
-   * shooting range targets, and other player capsules. Respects nearest surface hit so
-   * bullets cannot penetrate walls or obstacles.
+   * Authoritative line-of-sight bullet raycast against terrain, buildings, walls, doors,
+   * shooting range targets, and segmented player/bot hitboxes (head, torso, arms, legs).
+   * Movement capsules (GROUP_CHAR_BODY) are excluded so body/limb shots match visuals accurately.
    */
   public castBulletRay(
     shooterId: string,
@@ -149,16 +323,22 @@ export class ServerPhysicsWorld {
     maxDistance: number
   ): RayHitResult | null {
     if (!this.initialized) return null;
-    const shooterActor = this.actors.get(shooterId);
+    const shooterHitbox = this.hitboxes.get(shooterId);
     const ray = new RAPIER.Ray(origin, direction);
+    const filterGroups = makeInteractionGroups(
+      0xffff,
+      COLLISION_GROUP_WORLD | COLLISION_GROUP_HITBOX
+    );
 
     const hit = this.world.castRayAndGetNormal(
       ray,
       maxDistance,
       true,
       undefined,
+      filterGroups,
       undefined,
-      shooterActor?.collider
+      undefined,
+      (col) => !shooterHitbox?.handles.has(col.handle)
     );
     if (!hit) return null;
 
@@ -184,27 +364,27 @@ export class ServerPhysicsWorld {
         distance: toi,
         kind: targetHit.isHead ? 'target_head' : 'target_body',
         entityId: targetHit.targetId,
+        region: targetHit.isHead ? 'head' : 'torso',
       };
     }
 
-    const hitPlayerId = this.playerHandleMap.get(handle);
-    if (hitPlayerId && hitPlayerId !== shooterId) {
-      const hitActor = this.actors.get(hitPlayerId);
-      let isHead = false;
-      if (hitActor) {
-        const half = hitActor.crouching
-          ? PLAYER_PHYSICS.crouchHalfHeight
-          : PLAYER_PHYSICS.standHalfHeight;
-        const centerY = hitActor.rigidBody.translation().y;
-        const topY = centerY + half + PLAYER_PHYSICS.radius;
-        isHead = pos.y >= topY - 0.34;
-      }
+    const hitboxHit = this.hitboxHandleMap.get(handle);
+    if (hitboxHit && hitboxHit.playerId !== shooterId) {
+      const kind: RayHitResult['kind'] =
+        hitboxHit.region === 'head'
+          ? 'player_head'
+          : hitboxHit.region === 'arm'
+            ? 'player_arm'
+            : hitboxHit.region === 'leg'
+              ? 'player_leg'
+              : 'player_body';
       return {
         pos,
         normal,
         distance: toi,
-        kind: isHead ? 'player_head' : 'player_body',
-        entityId: hitPlayerId,
+        kind,
+        entityId: hitboxHit.playerId,
+        region: hitboxHit.region,
       };
     }
 

@@ -148,7 +148,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             <div className="flex flex-col gap-1">
               <span className="text-[11px] font-medium text-slate-300">Graphics</span>
               <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#0b1015] border border-white/10">
-                {(['low', 'medium', 'high'] as GraphicsQuality[]).map((q) => (
+                {(['low', 'high', 'ultra'] as GraphicsQuality[]).map((q) => (
                   <button
                     key={q}
                     type="button"

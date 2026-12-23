@@ -2,13 +2,38 @@ export type PlatformType = 'android' | 'pc';
 
 export type PerspectiveMode = 'tpp' | 'fpp';
 
-export type GraphicsQuality = 'low' | 'medium' | 'high';
+export type GraphicsQuality = 'low' | 'high' | 'ultra';
+
+export type HitRegion = 'head' | 'torso' | 'arm' | 'leg';
 
 export type ControlScheme = 'auto' | 'touch' | 'desktop';
 
 export type TimeOfDayMode = 'dawn' | 'day' | 'sunset' | 'night';
 
 export type WeatherMode = 'clear' | 'overcast' | 'fog' | 'rain';
+
+export type FlightPhase = 'aircraft' | 'freefall' | 'parachute' | 'landing' | 'ground';
+
+export interface FlightRoute {
+  id: string;
+  name: string;
+  startX: number;
+  startZ: number;
+  endX: number;
+  endZ: number;
+  altitude: number;
+  speed: number;
+}
+
+export interface AircraftState {
+  route: FlightRoute;
+  elapsedSec: number;
+  progress: number;
+  active: boolean;
+  rampOpen: boolean;
+  position: Vec3;
+  yaw: number;
+}
 
 export type MapLocationKind =
   | 'town'
@@ -149,6 +174,10 @@ export interface NetPlayerState {
   reloadProgress: number; // 0..1
   equipProgress: number;  // 0..1 (1 = ready)
   lastProcessedSeq: number;
+  flightPhase?: FlightPhase;
+  parachuteOpen?: number; // 0..1
+  altitudeAGL?: number;
+  airVel?: Vec3;
 }
 
 export interface ShotVisualEvent {
@@ -158,14 +187,22 @@ export interface ShotVisualEvent {
   impacts: Array<{
     pos: Vec3;
     normal: Vec3;
-    hitKind: 'world' | 'target_body' | 'target_head' | 'player_body' | 'player_head' | 'none';
+    hitKind:
+      | 'world'
+      | 'target_body'
+      | 'target_head'
+      | 'player_body'
+      | 'player_head'
+      | 'player_arm'
+      | 'player_leg'
+      | 'none';
     damage: number;
   }>;
   serverTime: number;
 }
 
 export interface HitConfirmEvent {
-  hitKind: 'body' | 'head';
+  hitKind: 'body' | 'head' | 'arm' | 'leg';
   damage: number;
   eliminated: boolean;
   targetLabel?: string;
@@ -228,6 +265,16 @@ export type ClientToServerMessage =
       type: 'client:respawn';
     }
   | {
+      type: 'client:jump_aircraft';
+    }
+  | {
+      type: 'client:deploy_parachute';
+    }
+  | {
+      type: 'client:start_drop';
+      routeIndex?: number;
+    }
+  | {
       type: 'client:ping';
       clientTime: number;
     };
@@ -243,6 +290,7 @@ export type ServerToClientMessage =
       targets: RangeTargetState[];
       botConfig: BotConfig;
       openDoorIds?: string[];
+      aircraft?: AircraftState;
     }
   | {
       type: 'server:snapshot';
@@ -252,6 +300,7 @@ export type ServerToClientMessage =
       targets: RangeTargetState[];
       botConfig: BotConfig;
       openDoorIds?: string[];
+      aircraft?: AircraftState;
     }
   | {
       type: 'server:player_joined';

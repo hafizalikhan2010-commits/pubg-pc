@@ -71,7 +71,9 @@ export class CombatEffects {
         impact.hitKind === 'target_body' ||
         impact.hitKind === 'target_head' ||
         impact.hitKind === 'player_body' ||
-        impact.hitKind === 'player_head';
+        impact.hitKind === 'player_head' ||
+        impact.hitKind === 'player_arm' ||
+        impact.hitKind === 'player_leg';
       const mat = new THREE.LineBasicMaterial({
         color: isHit ? 0xffb703 : 0xfff3c4,
         transparent: true,
@@ -95,7 +97,10 @@ export class CombatEffects {
     const mat =
       hitKind === 'target_head' || hitKind === 'player_head'
         ? this.headSparkMat
-        : hitKind === 'target_body' || hitKind === 'player_body'
+        : hitKind === 'target_body' ||
+            hitKind === 'player_body' ||
+            hitKind === 'player_arm' ||
+            hitKind === 'player_leg'
           ? this.targetSparkMat
           : this.worldSparkMat;
 

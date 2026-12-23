@@ -3,6 +3,7 @@ import type { IncomingMessage } from 'node:http';
 import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  BOT_DIFFICULTY_PROFILES,
   BOT_PATROL_WAYPOINTS,
   BOT_ROSTER,
   BOT_SPAWN_SLOTS,
@@ -19,7 +20,19 @@ import {
   isAmmoItem,
   isWeaponItem,
 } from '../shared/items.ts';
+import {
+  FLIGHT_CONFIG,
+  FLIGHT_ROUTES,
+  createInitialAircraftState,
+  getAircraftExitWorldPos,
+  getAircraftInteriorWorldPos,
+  getAirborneLandingSurfaceY,
+  sampleAircraftState,
+  stepAirbornePhysics,
+} from '../shared/flightSystem.ts';
+import { MAP_LOCATIONS } from '../shared/mapLocations.ts';
 import type {
+  AircraftState,
   AmmoKind,
   BotConfig,
   ClientToServerMessage,
@@ -55,6 +68,7 @@ import {
 import {
   createBotRuntimeState,
   notifyBotDamaged,
+  notifyBotHeardShot,
   updateBotBrain,
   type BotEntityView,
   type BotRuntimeState,
@@ -75,6 +89,7 @@ interface ConnectedPlayer {
   reloadDurationSec: number;
   equipReadyAtSec: number;
   equipDurationSec: number;
+  landingEndsAtSec: number | null;
 }
 
 interface InternalTarget {
@@ -86,6 +101,8 @@ interface InternalBot {
   player: ConnectedPlayer;
   brain: BotRuntimeState;
   rosterIndex: number;
+  dropProgress: number;
+  targetDropPos: { x: number; z: number };
 }
 
 export class GameServer {
@@ -101,6 +118,8 @@ export class GameServer {
   private spawnCounter = 0;
   private nextLootRespawnSec = 0;
   private botCallbacks: BotWorldCallbacks;
+  private routeIndex = 0;
+  private aircraft: AircraftState = createInitialAircraftState(0);
 
   constructor(httpServer: HttpServer) {
     this.wss = new WebSocketServer({
@@ -256,6 +275,15 @@ export class GameServer {
         case 'client:respawn':
           this.handleRespawn(player);
           break;
+        case 'client:jump_aircraft':
+          this.handleJumpAircraft(player);
+          break;
+        case 'client:deploy_parachute':
+          this.handleDeployParachute(player);
+          break;
+        case 'client:start_drop':
+          this.handleStartDrop(player, msg.routeIndex);
+          break;
       }
     });
 
@@ -308,18 +336,26 @@ export class GameServer {
 
     const teamId = this.botConfig.teamMode === 'squads' ? 'alpha' : `solo_${playerId}`;
 
-    // Give each player starting supplies + Kestrel-55 AR & reserve ammo so combat can be tested immediately
+    // Ensure a fresh transport pass if current aircraft already passed jump zone
+    if (!this.aircraft.active || this.aircraft.progress >= FLIGHT_CONFIG.autoEjectProgress - 0.12) {
+      this.startNewFlight((this.routeIndex + 1) % FLIGHT_ROUTES.length, false);
+    }
+
+    const cabinPos = getAircraftInteriorWorldPos(this.aircraft);
+    const groundAtCabin = getGroundHeightAt(cabinPos.x, cabinPos.z);
+
+    // Match begins unarmed: players must loot weapons & ammo on the island
     const state: NetPlayerState = {
       id: playerId,
       callsign: safeCallsign,
       platform: platform === 'android' ? 'android' : 'pc',
       isBot: false,
       teamId,
-      position: { x: spawn.x, y: spawnY, z: spawn.z },
+      position: { ...cabinPos },
       velocity: { x: 0, y: 0, z: 0 },
-      yaw: spawn.yaw,
-      pitch: 0,
-      grounded: true,
+      yaw: this.aircraft.yaw + Math.PI, // face out the open rear cargo ramp
+      pitch: -0.22,
+      grounded: false,
       crouching: false,
       sprinting: false,
       aiming: false,
@@ -328,30 +364,22 @@ export class GameServer {
       health: 100,
       maxHealth: 100,
       stamina: 100,
-      inventory: [
-        { kind: 'bandage', quantity: 2 },
-        { kind: 'ammo_556', quantity: 90 },
-        { kind: 'ammo_9mm', quantity: 90 },
-        { kind: 'ammo_12g', quantity: 24 },
-        { kind: 'ammo_762', quantity: 20 },
-      ],
-      weapons: [
-        {
-          slotIndex: 0,
-          weaponId: 'kestrel_55',
-          ammoInMag: WEAPON_CATALOG.kestrel_55.magSize,
-          fireMode: WEAPON_CATALOG.kestrel_55.fireModes[0],
-        },
-        null,
-      ],
+      inventory: [],
+      weapons: [null, null],
       activeWeaponSlot: 0,
       isReloading: false,
       reloadProgress: 0,
       equipProgress: 1,
       lastProcessedSeq: 0,
+      flightPhase: 'aircraft',
+      parachuteOpen: 0,
+      altitudeAGL: Math.max(0, cabinPos.y - groundAtCabin),
+      airVel: { x: 0, y: 0, z: 0 },
     };
 
-    this.physics.addPlayer(playerId, state.position);
+    // Place collider disabled while riding aboard aircraft so mid-air hits cannot occur
+    this.physics.addPlayer(playerId, { x: spawn.x, y: spawnY, z: spawn.z });
+    this.physics.setPlayerColliderEnabled(playerId, false);
 
     const player: ConnectedPlayer = {
       id: playerId,
@@ -365,13 +393,14 @@ export class GameServer {
       reloadDurationSec: 0,
       equipReadyAtSec: 0,
       equipDurationSec: 0,
+      landingEndsAtSec: null,
       lastInput: {
         seq: 0,
         dt: 1 / WORLD_CONFIG.serverTickRate,
         moveX: 0,
         moveZ: 0,
-        yaw: spawn.yaw,
-        pitch: 0,
+        yaw: state.yaw,
+        pitch: state.pitch,
         sprint: false,
         walk: false,
         jump: false,
@@ -393,6 +422,7 @@ export class GameServer {
       targets: this.getTargetStates(),
       botConfig: this.botConfig,
       openDoorIds: Array.from(this.openDoorIds),
+      aircraft: this.aircraft,
     });
 
     this.broadcastExcept(playerId, {
@@ -467,33 +497,22 @@ export class GameServer {
     };
   }
 
-  private createBotLoadout(preferredWeapon: WeaponId): {
+  private initMatchLoadout(player: ConnectedPlayer, preserveLoadout = false): void {
+    if (preserveLoadout) return;
+    player.state.inventory = [];
+    player.state.weapons = [null, null];
+    player.state.activeWeaponSlot = 0;
+    this.cancelReload(player);
+  }
+
+  private createBotLoadout(): {
     weapons: Array<EquippedWeaponState | null>;
     inventory: Array<{ kind: InventoryItemKind; quantity: number }>;
   } {
-    const spec = WEAPON_CATALOG[preferredWeapon];
-    const startAmmo =
-      spec.ammoKind === 'ammo_556'
-        ? 60
-        : spec.ammoKind === 'ammo_9mm'
-          ? 70
-          : spec.ammoKind === 'ammo_12g'
-            ? 16
-            : 15;
+    // Bots follow the exact same fair battle royale rule as human players: start empty & loot!
     return {
-      weapons: [
-        {
-          slotIndex: 0,
-          weaponId: spec.id,
-          ammoInMag: spec.magSize,
-          fireMode: spec.fireModes[0],
-        },
-        null,
-      ],
-      inventory: [
-        { kind: 'bandage', quantity: 1 },
-        { kind: spec.ammoKind, quantity: startAmmo },
-      ],
+      weapons: [null, null],
+      inventory: [],
     };
   }
 
@@ -524,11 +543,21 @@ export class GameServer {
       const persona = BOT_ROSTER[rosterIndex % BOT_ROSTER.length];
       const botId = `bot_${rosterIndex + 1}`;
       const spawn = this.pickBestBotSpawn(botId);
-      const loadout = this.createBotLoadout(persona.preferredWeapon);
+      const loadout = this.createBotLoadout();
       const teamId =
         this.botConfig.teamMode === 'squads'
           ? squadOrder[rosterIndex % squadOrder.length]
           : `solo_${botId}`;
+
+      const boardPlane =
+        this.aircraft.active && this.aircraft.progress < FLIGHT_CONFIG.autoEjectProgress - 0.1;
+      const cabinPos = getAircraftInteriorWorldPos(this.aircraft);
+      const startPos = boardPlane ? { ...cabinPos } : { x: spawn.x, y: spawn.y, z: spawn.z };
+      const targetLoc = MAP_LOCATIONS[rosterIndex % MAP_LOCATIONS.length];
+      const dropProgress = Math.min(
+        0.78,
+        Math.max(0.14, 0.16 + ((rosterIndex * 0.13) % 0.56))
+      );
 
       const state: NetPlayerState = {
         id: botId,
@@ -542,11 +571,11 @@ export class GameServer {
           helmet: persona.helmet,
         },
         botBehavior: 'patrol',
-        position: { x: spawn.x, y: spawn.y, z: spawn.z },
+        position: startPos,
         velocity: { x: 0, y: 0, z: 0 },
-        yaw: spawn.yaw,
+        yaw: boardPlane ? this.aircraft.yaw + Math.PI : spawn.yaw,
         pitch: 0,
-        grounded: true,
+        grounded: !boardPlane,
         crouching: false,
         sprinting: false,
         aiming: false,
@@ -562,6 +591,10 @@ export class GameServer {
         reloadProgress: 0,
         equipProgress: 1,
         lastProcessedSeq: 0,
+        flightPhase: boardPlane ? 'aircraft' : 'ground',
+        parachuteOpen: 0,
+        altitudeAGL: boardPlane ? Math.max(0, cabinPos.y - getGroundHeightAt(cabinPos.x, cabinPos.z)) : 0,
+        airVel: { x: 0, y: 0, z: 0 },
       };
 
       const player: ConnectedPlayer = {
@@ -576,12 +609,13 @@ export class GameServer {
         reloadDurationSec: 0,
         equipReadyAtSec: 0,
         equipDurationSec: 0,
+        landingEndsAtSec: null,
         lastInput: {
           seq: 0,
           dt: 1 / WORLD_CONFIG.serverTickRate,
           moveX: 0,
           moveZ: 0,
-          yaw: spawn.yaw,
+          yaw: state.yaw,
           pitch: 0,
           sprint: false,
           walk: false,
@@ -594,21 +628,29 @@ export class GameServer {
 
       const brain = createBotRuntimeState(
         botId,
-        state.position,
+        { x: spawn.x, y: spawn.y, z: spawn.z },
         spawn.yaw,
         now,
         (rosterIndex % 5) * 0.04
       );
-      this.physics.addPlayer(botId, state.position);
-      this.bots.set(botId, { player, brain, rosterIndex });
+      this.physics.addPlayer(botId, { x: spawn.x, y: spawn.y, z: spawn.z });
+      if (boardPlane) {
+        this.physics.setPlayerColliderEnabled(botId, false);
+      }
+      this.bots.set(botId, {
+        player,
+        brain,
+        rosterIndex,
+        dropProgress,
+        targetDropPos: { x: targetLoc.x, z: targetLoc.z },
+      });
       this.broadcast({ type: 'server:player_joined', player: state });
     }
   }
 
   private respawnBot(bot: InternalBot): void {
-    const persona = BOT_ROSTER[bot.rosterIndex % BOT_ROSTER.length];
     const spawn = this.pickBestBotSpawn(bot.player.id);
-    const loadout = this.createBotLoadout(persona.preferredWeapon);
+    const loadout = this.createBotLoadout();
 
     bot.player.state.position = { x: spawn.x, y: spawn.y, z: spawn.z };
     bot.player.state.velocity = { x: 0, y: 0, z: 0 };
@@ -620,6 +662,11 @@ export class GameServer {
     bot.player.state.inventory = loadout.inventory;
     bot.player.state.weapons = loadout.weapons;
     bot.player.state.activeWeaponSlot = 0;
+    bot.player.state.flightPhase = 'ground';
+    bot.player.state.parachuteOpen = 0;
+    bot.player.state.altitudeAGL = 0;
+    bot.player.state.airVel = { x: 0, y: 0, z: 0 };
+    bot.player.landingEndsAtSec = null;
     this.cancelReload(bot.player);
     bot.brain = createBotRuntimeState(
       bot.player.id,
@@ -661,7 +708,7 @@ export class GameServer {
   }
 
   private handlePickup(player: ConnectedPlayer, itemId: string): void {
-    if (player.state.health <= 0) return;
+    if (player.state.health <= 0 || (player.state.flightPhase ?? 'ground') !== 'ground') return;
     const itemIdx = this.worldItems.findIndex((i) => i.id === itemId);
     if (itemIdx === -1) return;
 
@@ -837,7 +884,13 @@ export class GameServer {
   }
 
   private handleStartReload(player: ConnectedPlayer): void {
-    if (player.state.health <= 0 || player.state.isReloading) return;
+    if (
+      player.state.health <= 0 ||
+      player.state.isReloading ||
+      (player.state.flightPhase ?? 'ground') !== 'ground'
+    ) {
+      return;
+    }
     const equipped = player.state.weapons[player.state.activeWeaponSlot];
     if (!equipped) return;
     const spec = WEAPON_CATALOG[equipped.weaponId];
@@ -856,7 +909,13 @@ export class GameServer {
     rawPitch: number,
     ads: boolean
   ): void {
-    if (player.state.health <= 0 || player.state.isReloading) return;
+    if (
+      player.state.health <= 0 ||
+      player.state.isReloading ||
+      (player.state.flightPhase ?? 'ground') !== 'ground'
+    ) {
+      return;
+    }
     const now = this.nowSec();
     if (now < player.equipReadyAtSec) return;
 
@@ -864,8 +923,12 @@ export class GameServer {
     if (!equipped) return;
     const spec = WEAPON_CATALOG[equipped.weaponId];
 
-    // Enforce server-side fire rate (small tolerance for network jitter)
-    if (now - player.lastShotAtSec < spec.fireInterval * 0.85) return;
+    // Enforce server-side fire rate (bots also respect balanced difficulty cadence scale)
+    const botProfile = player.isBot ? BOT_DIFFICULTY_PROFILES[this.botConfig.difficulty] : null;
+    const minInterval = botProfile
+      ? spec.fireInterval * botProfile.fireCadenceScale
+      : spec.fireInterval * 0.85;
+    if (now - player.lastShotAtSec < minInterval) return;
 
     if (equipped.ammoInMag <= 0) {
       this.handleStartReload(player);
@@ -908,10 +971,26 @@ export class GameServer {
 
     const impacts: ShotVisualEvent['impacts'] = [];
     let hitConfirmed = false;
-    let hitConfirmKind: 'body' | 'head' = 'body';
+    let hitConfirmKind: 'body' | 'head' | 'arm' | 'leg' = 'body';
     let hitConfirmEliminated = false;
     let hitConfirmLabel: string | undefined;
     let totalDamageDealt = 0;
+
+    // Alert nearby bots to the sound of gunfire (symmetric for human & bot shots!)
+    for (const bot of this.bots.values()) {
+      if (bot.player.id === player.id || bot.player.state.health <= 0) continue;
+      if ((bot.player.state.flightPhase ?? 'ground') !== 'ground') continue;
+      notifyBotHeardShot(
+        bot.brain,
+        player.id,
+        origin,
+        bot.player.state.position,
+        now,
+        this.botConfig.difficulty
+      );
+    }
+
+    const damageScale = botProfile ? botProfile.damageMult : 1.0;
 
     for (let i = 0; i < spec.pellets; i++) {
       // Uniform cone spread inside spreadRad
@@ -948,7 +1027,10 @@ export class GameServer {
       if (hit.kind === 'target_body' || hit.kind === 'target_head') {
         const entry = hit.entityId ? this.targets.get(hit.entityId) : undefined;
         if (entry && entry.state.alive) {
-          damage = hit.kind === 'target_head' ? spec.damageHead : spec.damageBody;
+          damage = Math.max(
+            1,
+            Math.round((hit.kind === 'target_head' ? spec.damageHead : spec.damageBody) * damageScale)
+          );
           entry.state.hp = Math.max(0, entry.state.hp - damage);
           if (entry.state.hp <= 0) {
             entry.state.alive = false;
@@ -962,7 +1044,12 @@ export class GameServer {
           if (eliminated) hitConfirmEliminated = true;
           hitConfirmLabel = entry.state.label;
         }
-      } else if (hit.kind === 'player_body' || hit.kind === 'player_head') {
+      } else if (
+        hit.kind === 'player_body' ||
+        hit.kind === 'player_head' ||
+        hit.kind === 'player_arm' ||
+        hit.kind === 'player_leg'
+      ) {
         const victim = hit.entityId ? this.findEntity(hit.entityId) : undefined;
         if (victim && victim.state.health > 0) {
           // Friendly-fire check: never damage teammates sharing the same teamId
@@ -972,19 +1059,41 @@ export class GameServer {
             player.state.teamId === victim.state.teamId;
 
           if (!sameTeam) {
-            damage = hit.kind === 'player_head' ? spec.damageHead : spec.damageBody;
+            const baseDamage =
+              hit.kind === 'player_head'
+                ? spec.damageHead
+                : hit.kind === 'player_arm'
+                  ? spec.damageBody * 0.75
+                  : hit.kind === 'player_leg'
+                    ? spec.damageBody * 0.65
+                    : spec.damageBody;
+            damage = Math.max(1, Math.round(baseDamage * damageScale));
             victim.state.health = Math.max(0, victim.state.health - damage);
             eliminated = victim.state.health <= 0;
             totalDamageDealt += damage;
             hitConfirmed = true;
-            if (hit.kind === 'player_head') hitConfirmKind = 'head';
+            if (hit.kind === 'player_head') {
+              hitConfirmKind = 'head';
+            } else if (hit.kind === 'player_body' && hitConfirmKind !== 'head') {
+              hitConfirmKind = 'body';
+            } else if (hit.kind === 'player_arm' && hitConfirmKind !== 'head' && hitConfirmKind !== 'body') {
+              hitConfirmKind = 'arm';
+            } else if (hit.kind === 'player_leg' && hitConfirmKind !== 'head' && hitConfirmKind !== 'body' && hitConfirmKind !== 'arm') {
+              hitConfirmKind = 'leg';
+            }
             if (eliminated) hitConfirmEliminated = true;
             hitConfirmLabel = victim.state.callsign;
 
             if (victim.isBot && !eliminated) {
               const victimBot = this.bots.get(victim.id);
               if (victimBot) {
-                notifyBotDamaged(victimBot.brain, player.id, now, this.botConfig.difficulty);
+                notifyBotDamaged(
+                  victimBot.brain,
+                  player.id,
+                  player.state.position,
+                  now,
+                  this.botConfig.difficulty
+                );
               }
             }
 
@@ -1042,15 +1151,120 @@ export class GameServer {
     }
   }
 
+  private startNewFlight(routeIndex?: number, boardAllBots = false): void {
+    if (routeIndex !== undefined && Number.isFinite(routeIndex)) {
+      this.routeIndex = ((Math.floor(routeIndex) % FLIGHT_ROUTES.length) + FLIGHT_ROUTES.length) % FLIGHT_ROUTES.length;
+    }
+    this.aircraft = createInitialAircraftState(this.routeIndex);
+
+    if (boardAllBots) {
+      const cabinPos = getAircraftInteriorWorldPos(this.aircraft);
+      const groundAtCabin = getGroundHeightAt(cabinPos.x, cabinPos.z);
+      for (const bot of this.bots.values()) {
+        if (bot.player.state.health <= 0) continue;
+        bot.player.state.flightPhase = 'aircraft';
+        bot.player.state.position = { ...cabinPos };
+        bot.player.state.velocity = { x: 0, y: 0, z: 0 };
+        bot.player.state.airVel = { x: 0, y: 0, z: 0 };
+        bot.player.state.parachuteOpen = 0;
+        bot.player.state.grounded = false;
+        bot.player.state.altitudeAGL = Math.max(0, cabinPos.y - groundAtCabin);
+        bot.player.landingEndsAtSec = null;
+        this.physics.setPlayerColliderEnabled(bot.player.id, false);
+        const loc = MAP_LOCATIONS[bot.rosterIndex % MAP_LOCATIONS.length];
+        bot.targetDropPos = { x: loc.x, z: loc.z };
+        bot.dropProgress = Math.min(0.78, Math.max(0.14, 0.16 + ((bot.rosterIndex * 0.13) % 0.56)));
+      }
+    }
+  }
+
+  private boardPlayerOnAircraft(player: ConnectedPlayer): void {
+    const cabinPos = getAircraftInteriorWorldPos(this.aircraft);
+    const groundAtCabin = getGroundHeightAt(cabinPos.x, cabinPos.z);
+    player.state.flightPhase = 'aircraft';
+    player.state.position = { ...cabinPos };
+    player.state.velocity = { x: 0, y: 0, z: 0 };
+    player.state.airVel = { x: 0, y: 0, z: 0 };
+    player.state.parachuteOpen = 0;
+    player.state.grounded = false;
+    player.state.crouching = false;
+    player.state.sprinting = false;
+    player.state.aiming = false;
+    player.state.altitudeAGL = Math.max(0, cabinPos.y - groundAtCabin);
+    player.state.yaw = this.aircraft.yaw + Math.PI;
+    player.state.pitch = -0.22;
+    player.landingEndsAtSec = null;
+    this.cancelReload(player);
+    player.inputQueue = [];
+    this.physics.setPlayerColliderEnabled(player.id, false);
+  }
+
+  private handleStartDrop(player: ConnectedPlayer, routeIndex?: number): void {
+    if (player.state.health <= 0) {
+      player.state.health = player.state.maxHealth;
+      player.state.stamina = 100;
+      this.initMatchLoadout(player, false);
+    }
+    const nextIdx =
+      routeIndex !== undefined && Number.isFinite(routeIndex)
+        ? Math.floor(routeIndex)
+        : (this.routeIndex + 1) % FLIGHT_ROUTES.length;
+    this.startNewFlight(nextIdx, false);
+    this.boardPlayerOnAircraft(player);
+  }
+
+  private handleJumpAircraft(player: ConnectedPlayer): void {
+    if (player.state.health <= 0) return;
+    if (player.state.flightPhase !== 'aircraft') return;
+    if (!this.aircraft.active || this.aircraft.progress < FLIGHT_CONFIG.canJumpStartProgress) return;
+
+    const exitPos = getAircraftExitWorldPos(this.aircraft);
+    const fwdX = -Math.sin(this.aircraft.yaw);
+    const fwdZ = -Math.cos(this.aircraft.yaw);
+    const surfaceY = getAirborneLandingSurfaceY(exitPos.x, exitPos.z, exitPos.y);
+
+    player.state.flightPhase = 'freefall';
+    player.state.position = { ...exitPos };
+    player.state.velocity = { x: fwdX * 8, y: -6, z: fwdZ * 8 };
+    player.state.airVel = { x: fwdX * 8, y: -6, z: fwdZ * 8 };
+    player.state.parachuteOpen = 0;
+    player.state.grounded = false;
+    player.state.altitudeAGL = Math.max(0, exitPos.y - surfaceY);
+    player.state.yaw = this.aircraft.yaw;
+    player.inputQueue = [];
+    this.physics.setPlayerColliderEnabled(player.id, false);
+  }
+
+  private handleDeployParachute(player: ConnectedPlayer): void {
+    if (player.state.health <= 0) return;
+    if (player.state.flightPhase !== 'freefall') return;
+    const surfaceY = getAirborneLandingSurfaceY(
+      player.state.position.x,
+      player.state.position.z,
+      player.state.position.y
+    );
+    const agl = Math.max(0, player.state.position.y - surfaceY);
+    if (agl < FLIGHT_CONFIG.manualDeployMinAGL) return;
+
+    player.state.flightPhase = 'parachute';
+    player.state.parachuteOpen = 0.05;
+    player.state.altitudeAGL = agl;
+  }
+
   private handleRespawn(player: ConnectedPlayer): void {
     const spawn = SPAWN_POINTS[player.spawnIndex % SPAWN_POINTS.length];
     const spawnY = getGroundHeightAt(spawn.x, spawn.z) + 0.05;
     player.state.position = { x: spawn.x, y: spawnY, z: spawn.z };
     player.state.velocity = { x: 0, y: 0, z: 0 };
+    player.state.airVel = { x: 0, y: 0, z: 0 };
+    player.state.flightPhase = 'ground';
+    player.state.parachuteOpen = 0;
+    player.state.altitudeAGL = 0;
+    player.landingEndsAtSec = null;
     player.state.health = player.state.maxHealth;
     player.state.stamina = 100;
     player.state.crouching = false;
-    this.cancelReload(player);
+    this.initMatchLoadout(player, false);
     player.inputQueue = [];
     this.physics.addPlayer(player.id, player.state.position);
   }
@@ -1100,7 +1314,7 @@ export class GameServer {
   private replenishLootIfLow(now: number): void {
     if (now < this.nextLootRespawnSec) return;
     this.nextLootRespawnSec = now + 12;
-    if (this.worldItems.length >= 12) return;
+    if (this.worldItems.length >= 28) return;
 
     const supplyPool: InventoryItemKind[] = [
       'bandage',
@@ -1131,6 +1345,30 @@ export class GameServer {
     if (this.players.size === 0) return;
     const now = this.nowSec();
 
+    // Advance Suncrest C-48 transport aircraft along active flight route
+    if (this.aircraft.active) {
+      this.aircraft = sampleAircraftState(
+        this.aircraft.route,
+        this.aircraft.elapsedSec + tickDt,
+        true
+      );
+      if (this.aircraft.progress >= FLIGHT_CONFIG.autoEjectProgress) {
+        for (const player of this.players.values()) {
+          if (player.state.flightPhase === 'aircraft') {
+            this.handleJumpAircraft(player);
+          }
+        }
+        for (const bot of this.bots.values()) {
+          if (bot.player.state.flightPhase === 'aircraft') {
+            this.handleJumpAircraft(bot.player);
+          }
+        }
+      }
+      if (this.aircraft.progress >= 1) {
+        this.aircraft = { ...this.aircraft, active: false };
+      }
+    }
+
     this.replenishLootIfLow(now);
 
     // Respawn knocked-down shooting range targets after cooldown
@@ -1146,7 +1384,96 @@ export class GameServer {
     // Step human players
     for (const player of this.players.values()) {
       const dead = player.state.health <= 0;
+      const phase = player.state.flightPhase ?? 'ground';
       this.updateReloadAndEquip(player, now);
+
+      if (phase === 'aircraft') {
+        const cabinPos = getAircraftInteriorWorldPos(this.aircraft);
+        player.state.position = cabinPos;
+        player.state.velocity = { x: 0, y: 0, z: 0 };
+        player.state.grounded = false;
+        player.state.sprinting = false;
+        player.state.aiming = false;
+        player.state.altitudeAGL = Math.max(
+          0,
+          cabinPos.y - getGroundHeightAt(cabinPos.x, cabinPos.z)
+        );
+        while (player.inputQueue.length > 0) {
+          const input = player.inputQueue.shift()!;
+          player.state.yaw = input.yaw;
+          player.state.pitch = input.pitch;
+          player.state.perspective = input.perspective;
+          player.state.lastProcessedSeq = input.seq;
+          player.lastInput = input;
+        }
+        continue;
+      }
+
+      if (phase === 'freefall' || phase === 'parachute') {
+        const stepAir = (input: PlayerInputPacket) => {
+          const curPhase = player.state.flightPhase;
+          if (curPhase !== 'freefall' && curPhase !== 'parachute') return;
+          const res = stepAirbornePhysics(
+            curPhase,
+            player.state.position,
+            player.state.airVel ?? player.state.velocity,
+            player.state.parachuteOpen ?? 0,
+            input,
+            input.dt
+          );
+          player.state.flightPhase = res.phase;
+          player.state.position = res.position;
+          player.state.velocity = res.velocity;
+          player.state.airVel = res.velocity;
+          player.state.parachuteOpen = res.parachuteOpen;
+          player.state.altitudeAGL = res.altitudeAGL;
+          player.state.grounded = res.landed;
+          player.state.yaw = input.yaw;
+          player.state.pitch = input.pitch;
+          player.state.aiming = false;
+          player.state.perspective = input.perspective;
+          player.state.lastProcessedSeq = input.seq;
+          player.lastInput = input;
+
+          if (res.landed) {
+            player.landingEndsAtSec = now + FLIGHT_CONFIG.landingAnimDurationSec;
+            this.physics.addPlayer(player.id, {
+              x: res.position.x,
+              y: res.position.y + 0.05,
+              z: res.position.z,
+            });
+          }
+        };
+
+        if (player.inputQueue.length > 0) {
+          while (player.inputQueue.length > 0) {
+            const input = player.inputQueue.shift()!;
+            stepAir(input);
+          }
+        } else {
+          stepAir({ ...player.lastInput, moveX: 0, moveZ: 0, dt: tickDt });
+        }
+        continue;
+      }
+
+      if (phase === 'landing') {
+        while (player.inputQueue.length > 0) {
+          const input = player.inputQueue.shift()!;
+          player.state.yaw = input.yaw;
+          player.state.pitch = input.pitch;
+          player.state.perspective = input.perspective;
+          player.state.lastProcessedSeq = input.seq;
+          player.lastInput = input;
+        }
+        player.state.velocity = { x: 0, y: 0, z: 0 };
+        player.state.grounded = true;
+        player.state.altitudeAGL = 0;
+        if (player.landingEndsAtSec === null || now >= player.landingEndsAtSec) {
+          player.state.flightPhase = 'ground';
+          player.landingEndsAtSec = null;
+        }
+        continue;
+      }
 
       if (player.inputQueue.length > 0) {
         while (player.inputQueue.length > 0) {
@@ -1222,12 +1549,82 @@ export class GameServer {
       }
     }
 
-    // Step AI bots through exact same Rapier physics controller
+    // Step AI bots through aircraft/parachute drops and exact same Rapier physics controller
     for (const bot of this.bots.values()) {
       const dead = bot.player.state.health <= 0;
       if (dead) {
         if (bot.brain.respawnAtSec !== null && now >= bot.brain.respawnAtSec) {
           this.respawnBot(bot);
+        }
+        continue;
+      }
+
+      const bPhase = bot.player.state.flightPhase ?? 'ground';
+      if (bPhase === 'aircraft') {
+        const cabinPos = getAircraftInteriorWorldPos(this.aircraft);
+        bot.player.state.position = cabinPos;
+        bot.player.state.velocity = { x: 0, y: 0, z: 0 };
+        bot.player.state.altitudeAGL = Math.max(
+          0,
+          cabinPos.y - getGroundHeightAt(cabinPos.x, cabinPos.z)
+        );
+        if (this.aircraft.progress >= bot.dropProgress) {
+          this.handleJumpAircraft(bot.player);
+        }
+        continue;
+      }
+
+      if (bPhase === 'freefall' || bPhase === 'parachute') {
+        const dx = bot.targetDropPos.x - bot.player.state.position.x;
+        const dz = bot.targetDropPos.z - bot.player.state.position.z;
+        const dist = Math.hypot(dx, dz);
+        const targetYaw = dist > 4 ? Math.atan2(-dx, -dz) : bot.player.state.yaw;
+        const steerZ = dist > 8 ? 1 : dist > 3 ? 0.35 : -0.5;
+        const res = stepAirbornePhysics(
+          bPhase,
+          bot.player.state.position,
+          bot.player.state.airVel ?? bot.player.state.velocity,
+          bot.player.state.parachuteOpen ?? 0,
+          { moveX: 0, moveZ: steerZ, yaw: targetYaw },
+          tickDt
+        );
+        bot.player.state.flightPhase = res.phase;
+        bot.player.state.position = res.position;
+        bot.player.state.velocity = res.velocity;
+        bot.player.state.airVel = res.velocity;
+        bot.player.state.parachuteOpen = res.parachuteOpen;
+        bot.player.state.altitudeAGL = res.altitudeAGL;
+        bot.player.state.yaw = targetYaw;
+        bot.player.state.grounded = res.landed;
+
+        if (res.landed) {
+          const groundY = getGroundHeightAt(res.position.x, res.position.z);
+          let landPos = { x: res.position.x, y: res.position.y + 0.05, z: res.position.z };
+          if (res.position.y <= groundY + 0.6) {
+            const safe = resolveClearSpawnPoint(res.position.x, res.position.z, 1.0);
+            landPos = { x: safe.x, y: getGroundHeightAt(safe.x, safe.z) + 0.05, z: safe.z };
+          }
+          bot.player.state.position = landPos;
+          bot.player.landingEndsAtSec = now + FLIGHT_CONFIG.landingAnimDurationSec;
+          this.physics.addPlayer(bot.player.id, landPos);
+          bot.brain = createBotRuntimeState(
+            bot.player.id,
+            landPos,
+            targetYaw,
+            now,
+            (bot.rosterIndex % 5) * 0.04
+          );
+        }
+        continue;
+      }
+
+      if (bPhase === 'landing') {
+        bot.player.state.velocity = { x: 0, y: 0, z: 0 };
+        bot.player.state.grounded = true;
+        bot.player.state.altitudeAGL = 0;
+        if (bot.player.landingEndsAtSec === null || now >= bot.player.landingEndsAtSec) {
+          bot.player.state.flightPhase = 'ground';
+          bot.player.landingEndsAtSec = null;
         }
         continue;
       }
@@ -1286,11 +1683,12 @@ export class GameServer {
       targets: this.getTargetStates(),
       botConfig: this.botConfig,
       openDoorIds: Array.from(this.openDoorIds),
+      aircraft: this.aircraft,
     });
   }
 
   private handleToggleDoor(player: ConnectedPlayer, doorId: string): void {
-    if (player.state.health <= 0) return;
+    if (player.state.health <= 0 || (player.state.flightPhase ?? 'ground') !== 'ground') return;
     const door = WORLD_DOORS.find((d) => d.id === doorId);
     if (!door) return;
     const dist = Math.hypot(

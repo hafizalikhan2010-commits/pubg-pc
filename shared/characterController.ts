@@ -11,6 +11,15 @@ import type { PlayerInputPacket, Vec3 } from './types.ts';
 
 export type RapierModule = typeof RAPIER_NS;
 
+// Explicit Rapier interaction group bitmasks
+export const COLLISION_GROUP_WORLD = 0x0001;
+export const COLLISION_GROUP_CHAR_BODY = 0x0002;
+export const COLLISION_GROUP_HITBOX = 0x0004;
+
+export function makeInteractionGroups(memberships: number, filter: number): number {
+  return ((memberships & 0xffff) << 16) | (filter & 0xffff);
+}
+
 export interface CharacterPhysicsActor {
   rigidBody: RAPIER_NS.RigidBody;
   collider: RAPIER_NS.Collider;
@@ -44,6 +53,10 @@ export function eulerYXToQuat(rotY: number, rotX = 0): { x: number; y: number; z
  * and all static obstacles/buildings. Used identically on server and client.
  */
 export function populateStaticPhysicsWorld(RAPIER: RapierModule, world: RAPIER_NS.World): void {
+  const worldGroups = makeInteractionGroups(
+    COLLISION_GROUP_WORLD,
+    COLLISION_GROUP_WORLD | COLLISION_GROUP_CHAR_BODY
+  );
   const hf = buildHeightfieldData();
   const hfDesc = RAPIER.ColliderDesc.heightfield(
     hf.nrows,
@@ -52,6 +65,7 @@ export function populateStaticPhysicsWorld(RAPIER: RapierModule, world: RAPIER_N
     hf.scale
   );
   hfDesc.setFriction(0.9);
+  hfDesc.setCollisionGroups(worldGroups);
   world.createCollider(hfDesc);
 
   for (const obs of TEST_ARENA_OBSTACLES) {
@@ -69,6 +83,7 @@ export function populateStaticPhysicsWorld(RAPIER: RapierModule, world: RAPIER_N
     desc.setTranslation(obs.x, centerY, obs.z);
     desc.setRotation(eulerYXToQuat(obs.rotY, obs.rotX ?? 0));
     desc.setFriction(0.8);
+    desc.setCollisionGroups(worldGroups);
     world.createCollider(desc);
   }
 }
@@ -81,12 +96,17 @@ export function createDoorColliders(
   RAPIER: RapierModule,
   world: RAPIER_NS.World
 ): Map<string, RAPIER_NS.Collider> {
+  const worldGroups = makeInteractionGroups(
+    COLLISION_GROUP_WORLD,
+    COLLISION_GROUP_WORLD | COLLISION_GROUP_CHAR_BODY
+  );
   const map = new Map<string, RAPIER_NS.Collider>();
   for (const d of WORLD_DOORS) {
     const desc = RAPIER.ColliderDesc.cuboid(d.width * 0.5, d.height * 0.5, d.thickness * 0.5);
     desc.setTranslation(d.centerX, d.hingeY + d.height * 0.5, d.centerZ);
     desc.setRotation(eulerYXToQuat(d.closedRotY, 0));
     desc.setFriction(0.7);
+    desc.setCollisionGroups(worldGroups);
     const col = world.createCollider(desc);
     map.set(d.id, col);
   }
@@ -109,6 +129,9 @@ export function createCharacterActor(
   const rigidBody = world.createRigidBody(rbDesc);
 
   const colDesc = RAPIER.ColliderDesc.capsule(halfHeight, PLAYER_PHYSICS.radius);
+  colDesc.setCollisionGroups(
+    makeInteractionGroups(COLLISION_GROUP_CHAR_BODY, COLLISION_GROUP_WORLD)
+  );
   const collider = world.createCollider(colDesc, rigidBody);
 
   const controller = world.createCharacterController(0.03);

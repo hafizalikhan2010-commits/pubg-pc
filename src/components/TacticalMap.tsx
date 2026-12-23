@@ -7,7 +7,7 @@ import {
   ROAD_SEGMENTS,
   type MapLocationDef,
 } from '../../shared/mapLocations.ts';
-import type { MapWaypoint } from '../../shared/types.ts';
+import type { AircraftState, MapWaypoint } from '../../shared/types.ts';
 import {
   WORLD_BUILDING_FOOTPRINTS,
   WORLD_CONFIG,
@@ -220,6 +220,67 @@ function drawPlayerArrow(
   ctx.restore();
 }
 
+function drawAircraftOverlay(
+  ctx: CanvasRenderingContext2D,
+  worldToScreen: (wx: number, wz: number) => { x: number; y: number },
+  aircraft: AircraftState | null,
+  scale = 1
+): void {
+  if (!aircraft || !aircraft.active) return;
+  const startPt = worldToScreen(aircraft.route.startX, aircraft.route.startZ);
+  const endPt = worldToScreen(aircraft.route.endX, aircraft.route.endZ);
+  const curPt = worldToScreen(aircraft.position.x, aircraft.position.z);
+
+  // Dashed flight corridor line
+  ctx.save();
+  ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+  ctx.lineWidth = Math.max(1.5, 2.0 * scale);
+  ctx.setLineDash([7 * scale, 5 * scale]);
+  ctx.beginPath();
+  ctx.moveTo(startPt.x, startPt.y);
+  ctx.lineTo(endPt.x, endPt.y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Remaining route indicator tick dots
+  ctx.fillStyle = '#fbbf24';
+  ctx.beginPath();
+  ctx.arc(startPt.x, startPt.y, 2.5 * scale, 0, Math.PI * 2);
+  ctx.arc(endPt.x, endPt.y, 2.5 * scale, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Aircraft heading angle on north-up map (local -Z is yaw = 0 -> up on canvas)
+  ctx.translate(curPt.x, curPt.y);
+  ctx.rotate(-aircraft.yaw);
+
+  // Simple crisp C-48 silhouette
+  ctx.fillStyle = '#fef3c7';
+  ctx.strokeStyle = '#0b1015';
+  ctx.lineWidth = 1.4 * scale;
+  ctx.beginPath();
+  // Nose -> starboard wing -> fuselage -> tail -> port wing
+  ctx.moveTo(0, -9 * scale);
+  ctx.lineTo(2 * scale, -3 * scale);
+  ctx.lineTo(11 * scale, 0.5 * scale);
+  ctx.lineTo(11 * scale, 3 * scale);
+  ctx.lineTo(2 * scale, 1.5 * scale);
+  ctx.lineTo(1.8 * scale, 6.5 * scale);
+  ctx.lineTo(5 * scale, 8.5 * scale);
+  ctx.lineTo(5 * scale, 10 * scale);
+  ctx.lineTo(0, 8.5 * scale);
+  ctx.lineTo(-5 * scale, 10 * scale);
+  ctx.lineTo(-5 * scale, 8.5 * scale);
+  ctx.lineTo(-1.8 * scale, 6.5 * scale);
+  ctx.lineTo(-2 * scale, 1.5 * scale);
+  ctx.lineTo(-11 * scale, 3 * scale);
+  ctx.lineTo(-11 * scale, 0.5 * scale);
+  ctx.lineTo(-2 * scale, -3 * scale);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
 interface MinimapWidgetProps {
   telemetry: HudTelemetry;
   waypoint: MapWaypoint | null;
@@ -325,9 +386,27 @@ export const MinimapWidget: React.FC<MinimapWidgetProps> = ({
       ctx.stroke();
     }
 
+    // Flight route & live transport aircraft
+    drawAircraftOverlay(
+      ctx,
+      (wx, wz) => ({
+        x: half + (wx - telemetry.coords.x) * pxPerMeter,
+        y: half + (wz - telemetry.coords.z) * pxPerMeter,
+      }),
+      telemetry.aircraft,
+      0.75
+    );
+
     // Player arrow
     drawPlayerArrow(ctx, half, half, telemetry.headingDeg, 0.9);
-  }, [telemetry.coords.x, telemetry.coords.z, telemetry.headingDeg, telemetry.mapEntities, waypoint]);
+  }, [
+    telemetry.coords.x,
+    telemetry.coords.z,
+    telemetry.headingDeg,
+    telemetry.mapEntities,
+    telemetry.aircraft,
+    waypoint,
+  ]);
 
   return (
     <button
@@ -518,6 +597,9 @@ export const FullScreenMapModal: React.FC<FullScreenMapModalProps> = ({
       ctx.stroke();
     }
 
+    // Flight route & live transport aircraft
+    drawAircraftOverlay(ctx, worldToScreen, telemetry.aircraft, 1.05);
+
     // Player chevron
     const playerPt = worldToScreen(telemetry.coords.x, telemetry.coords.z);
     drawPlayerArrow(ctx, playerPt.x, playerPt.y, telemetry.headingDeg, 1.25);
@@ -531,6 +613,7 @@ export const FullScreenMapModal: React.FC<FullScreenMapModalProps> = ({
     telemetry.coords.z,
     telemetry.headingDeg,
     telemetry.mapEntities,
+    telemetry.aircraft,
     waypoint,
   ]);
 
@@ -634,8 +717,10 @@ export const FullScreenMapModal: React.FC<FullScreenMapModalProps> = ({
               Suncrest Island Map
             </h2>
             <p className="text-[11px] text-slate-300 font-mono-tabular mt-0.5 truncate">
-              {telemetry.locationName} · {telemetry.coords.x}, {telemetry.coords.z}
-              {wpDist !== null ? ` · Waypoint ${wpDist}m` : ' · Tap map to mark waypoint'}
+              {telemetry.flightPhase === 'aircraft'
+                ? 'Aboard C-48 · Tap any POI to mark your drop zone'
+                : `${telemetry.locationName} · ${telemetry.coords.x}, ${telemetry.coords.z}`}
+              {wpDist !== null ? ` · Waypoint ${wpDist}m` : telemetry.flightPhase === 'aircraft' ? '' : ' · Tap map to mark waypoint'}
             </p>
           </div>
         </div>
@@ -726,6 +811,10 @@ export const FullScreenMapModal: React.FC<FullScreenMapModalProps> = ({
             <span className="flex items-center gap-1">
               <span className="w-2.5 h-2.5 rounded-full bg-[#34d399] inline-block" />
               Ally
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="w-3 h-[2px] border-t-2 border-dashed border-amber-400 inline-block" />
+              Flight Path
             </span>
           </div>
         </div>

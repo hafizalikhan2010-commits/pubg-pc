@@ -84,6 +84,7 @@ export function buildTestEnvironment(
   scene: THREE.Scene,
   renderer: THREE.WebGLRenderer,
   materials: WorldMaterials,
+  cloudTexture: THREE.CanvasTexture,
   initialConfig: GraphicsConfig,
   isSoftwareGl: boolean
 ): BuiltWorld {
@@ -140,6 +141,7 @@ export function buildTestEnvironment(
     hemiLight,
     rimLight,
     materials,
+    cloudTexture,
     initialConfig
   );
 
@@ -725,64 +727,95 @@ export function buildTestEnvironment(
   hazardGroup.add(hazBase, hazRing);
   group.add(hazardGroup);
 
-  // 8. Instanced Forests (340 composite pine trees), Grass Tufts (860), and Rocks (220)
-  const MAX_TREES = 340;
-  const MAX_ROCKS = 220;
-  const MAX_GRASS = 860;
+  // 8. Instanced Forests (360 3-tier composite pine trees), Grass Tufts (960 crossed clusters), and Rocks (240)
+  const MAX_TREES = 360;
+  const MAX_ROCKS = 240;
+  const MAX_GRASS = 960;
 
-  const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.34, 3.4, 7));
-  trunkGeo.translate(0, 1.7, 0);
-  const canopyGeo = trackGeo(new THREE.ConeGeometry(2.1, 4.8, 7));
-  canopyGeo.translate(0, 4.7, 0);
-  const canopyTopGeo = trackGeo(new THREE.ConeGeometry(1.45, 3.4, 7));
-  canopyTopGeo.translate(0, 6.8, 0);
+  const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.16, 0.36, 3.8, 7));
+  trunkGeo.translate(0, 1.9, 0);
+  const canopyGeo = trackGeo(new THREE.ConeGeometry(2.35, 4.6, 8));
+  canopyGeo.translate(0, 4.2, 0);
+  const canopyMidGeo = trackGeo(new THREE.ConeGeometry(1.8, 3.8, 8));
+  canopyMidGeo.translate(0, 6.1, 0);
+  const canopyTopGeo = trackGeo(new THREE.ConeGeometry(1.15, 2.9, 7));
+  canopyTopGeo.translate(0, 7.9, 0);
 
   const treeTrunks = new THREE.InstancedMesh(trunkGeo, materials.treeTrunk, MAX_TREES);
   const treeCanopies = new THREE.InstancedMesh(canopyGeo, materials.treeCanopy, MAX_TREES);
+  const treeCanopiesMid = new THREE.InstancedMesh(canopyMidGeo, materials.treeCanopy, MAX_TREES);
   const treeCanopiesTop = new THREE.InstancedMesh(canopyTopGeo, materials.treeCanopy, MAX_TREES);
 
-  const smallRockGeo = trackGeo(new THREE.DodecahedronGeometry(0.85, 0));
-  smallRockGeo.translate(0, 0.35, 0);
+  const smallRockGeo = trackGeo(new THREE.DodecahedronGeometry(0.88, 1));
+  smallRockGeo.translate(0, 0.34, 0);
   const smallRocks = new THREE.InstancedMesh(smallRockGeo, materials.rock, MAX_ROCKS);
 
-  // Crossed grass tuft geometry (2 intersecting quads per instance = 4 triangles!)
-  const grassPlaneA = trackGeo(new THREE.PlaneGeometry(0.85, 0.65));
-  grassPlaneA.translate(0, 0.32, 0);
-  const grassTufts = new THREE.InstancedMesh(grassPlaneA, materials.grassTuft, MAX_GRASS);
+  // Volumetric crossed 2-plane grass tuft geometry (visible from every angle, 4 triangles total)
+  const grassCrossGeo = trackGeo(new THREE.BufferGeometry());
+  const hw = 0.44;
+  const gh = 0.68;
+  grassCrossGeo.setAttribute(
+    'position',
+    new THREE.BufferAttribute(
+      new Float32Array([
+        -hw, 0, 0, hw, 0, 0, hw, gh, 0, -hw, 0, 0, hw, gh, 0, -hw, gh, 0,
+        0, 0, -hw, 0, 0, hw, 0, gh, hw, 0, 0, -hw, 0, gh, hw, 0, gh, -hw,
+      ]),
+      3
+    )
+  );
+  grassCrossGeo.setAttribute(
+    'uv',
+    new THREE.BufferAttribute(
+      new Float32Array([
+        0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1,
+        0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1,
+      ]),
+      2
+    )
+  );
+  grassCrossGeo.computeVertexNormals();
+  const grassTufts = new THREE.InstancedMesh(grassCrossGeo, materials.grassTuft, MAX_GRASS);
 
   const dummy = new THREE.Object3D();
   const tintColor = new THREE.Color();
 
   let treeIdx = 0;
   let attempt = 1;
-  while (treeIdx < MAX_TREES && attempt < 3200) {
+  while (treeIdx < MAX_TREES && attempt < 3600) {
     attempt++;
     const angle = deterministicRand(attempt * 3.1) * Math.PI * 2;
-    const radius = 18 + Math.sqrt(deterministicRand(attempt * 7.7)) * 228;
+    const radius = 18 + Math.sqrt(deterministicRand(attempt * 7.7)) * 230;
     const x = Math.cos(angle) * radius;
     const z = Math.sin(angle) * radius;
     const y = getGroundHeightAt(x, z);
     if (y < WORLD_CONFIG.waterLevel + 1.1 || y > 15.5 || isBlockedForFoliage(x, z, 3.6)) continue;
 
-    const scale = 0.8 + deterministicRand(attempt * 11.3) * 0.52;
-    dummy.position.set(x, y - 0.12, z);
-    dummy.rotation.set(0, deterministicRand(attempt * 5.9) * Math.PI * 2, 0);
+    const scale = 0.8 + deterministicRand(attempt * 11.3) * 0.56;
+    const tiltX = (deterministicRand(attempt * 17.3) - 0.5) * 0.08;
+    const tiltZ = (deterministicRand(attempt * 21.1) - 0.5) * 0.08;
+    dummy.position.set(x, y - 0.14, z);
+    dummy.rotation.set(tiltX, deterministicRand(attempt * 5.9) * Math.PI * 2, tiltZ);
     dummy.scale.set(scale, scale, scale);
     dummy.updateMatrix();
     treeTrunks.setMatrixAt(treeIdx, dummy.matrix);
     treeCanopies.setMatrixAt(treeIdx, dummy.matrix);
+    treeCanopiesMid.setMatrixAt(treeIdx, dummy.matrix);
     treeCanopiesTop.setMatrixAt(treeIdx, dummy.matrix);
 
-    const shade = 0.78 + deterministicRand(attempt * 13.7) * 0.38;
-    tintColor.setRGB(0.24 * shade, 0.38 * shade, 0.21 * shade);
+    const shade = 0.74 + deterministicRand(attempt * 13.7) * 0.42;
+    tintColor.setRGB(0.2 * shade, 0.36 * shade, 0.19 * shade);
     treeCanopies.setColorAt(treeIdx, tintColor);
+    tintColor.setRGB(0.24 * shade, 0.41 * shade, 0.21 * shade);
+    treeCanopiesMid.setColorAt(treeIdx, tintColor);
+    tintColor.setRGB(0.29 * shade, 0.46 * shade, 0.24 * shade);
     treeCanopiesTop.setColorAt(treeIdx, tintColor);
     treeIdx++;
   }
 
   let rockIdx = 0;
   attempt = 1;
-  while (rockIdx < MAX_ROCKS && attempt < 1800) {
+  while (rockIdx < MAX_ROCKS && attempt < 2000) {
     attempt++;
     const angle = deterministicRand(attempt * 19.1) * Math.PI * 2;
     const radius = 16 + Math.sqrt(deterministicRand(attempt * 23.3)) * 240;
@@ -791,12 +824,12 @@ export function buildTestEnvironment(
     const y = getGroundHeightAt(x, z);
     if (y < WORLD_CONFIG.waterLevel + 0.1 || isBlockedForFoliage(x, z, 2.2)) continue;
 
-    const sx = 0.8 + deterministicRand(attempt * 29.3) * 1.4;
-    const sy = 0.55 + deterministicRand(attempt * 31.7) * 0.95;
-    const sz = 0.8 + deterministicRand(attempt * 37.9) * 1.4;
-    dummy.position.set(x, y - 0.14, z);
+    const sx = 0.8 + deterministicRand(attempt * 29.3) * 1.45;
+    const sy = 0.52 + deterministicRand(attempt * 31.7) * 0.96;
+    const sz = 0.8 + deterministicRand(attempt * 37.9) * 1.45;
+    dummy.position.set(x, y - 0.16, z);
     dummy.rotation.set(
-      deterministicRand(attempt * 41.1) * 0.25,
+      deterministicRand(attempt * 41.1) * 0.28,
       deterministicRand(attempt * 43.3) * Math.PI * 2,
       0
     );
@@ -804,15 +837,15 @@ export function buildTestEnvironment(
     dummy.updateMatrix();
     smallRocks.setMatrixAt(rockIdx, dummy.matrix);
 
-    const rShade = 0.82 + deterministicRand(attempt * 47.7) * 0.3;
-    tintColor.setRGB(rShade, rShade * 0.98, rShade * 0.94);
+    const rShade = 0.78 + deterministicRand(attempt * 47.7) * 0.34;
+    tintColor.setRGB(rShade, rShade * 0.97, rShade * 0.92);
     smallRocks.setColorAt(rockIdx, tintColor);
     rockIdx++;
   }
 
   let grassIdx = 0;
   attempt = 1;
-  while (grassIdx < MAX_GRASS && attempt < 4000) {
+  while (grassIdx < MAX_GRASS && attempt < 4600) {
     attempt++;
     const angle = deterministicRand(attempt * 53.3) * Math.PI * 2;
     const radius = 14 + Math.sqrt(deterministicRand(attempt * 61.7)) * 185;
@@ -821,7 +854,7 @@ export function buildTestEnvironment(
     const y = getGroundHeightAt(x, z);
     if (y < WORLD_CONFIG.waterLevel + 1.3 || y > 13.0 || isBlockedForFoliage(x, z, 1.8)) continue;
 
-    const s = 0.8 + deterministicRand(attempt * 71.1) * 0.7;
+    const s = 0.78 + deterministicRand(attempt * 71.1) * 0.72;
     dummy.position.set(x, y - 0.04, z);
     dummy.rotation.set(0, deterministicRand(attempt * 79.3) * Math.PI, 0);
     dummy.scale.set(s, s, s);
@@ -832,8 +865,10 @@ export function buildTestEnvironment(
 
   treeTrunks.instanceMatrix.needsUpdate = true;
   treeCanopies.instanceMatrix.needsUpdate = true;
+  treeCanopiesMid.instanceMatrix.needsUpdate = true;
   treeCanopiesTop.instanceMatrix.needsUpdate = true;
   if (treeCanopies.instanceColor) treeCanopies.instanceColor.needsUpdate = true;
+  if (treeCanopiesMid.instanceColor) treeCanopiesMid.instanceColor.needsUpdate = true;
   if (treeCanopiesTop.instanceColor) treeCanopiesTop.instanceColor.needsUpdate = true;
   smallRocks.instanceMatrix.needsUpdate = true;
   if (smallRocks.instanceColor) smallRocks.instanceColor.needsUpdate = true;
@@ -841,11 +876,12 @@ export function buildTestEnvironment(
 
   treeTrunks.computeBoundingSphere();
   treeCanopies.computeBoundingSphere();
+  treeCanopiesMid.computeBoundingSphere();
   treeCanopiesTop.computeBoundingSphere();
   smallRocks.computeBoundingSphere();
   grassTufts.computeBoundingSphere();
 
-  group.add(treeTrunks, treeCanopies, treeCanopiesTop, smallRocks, grassTufts);
+  group.add(treeTrunks, treeCanopies, treeCanopiesMid, treeCanopiesTop, smallRocks, grassTufts);
 
   const applyGraphicsConfig = (config: GraphicsConfig, softwareGl: boolean) => {
     activeConfig = config;
@@ -861,11 +897,14 @@ export function buildTestEnvironment(
 
     treeTrunks.count = Math.max(24, Math.floor(treeIdx * config.foliageDensity));
     treeCanopies.count = treeTrunks.count;
+    treeCanopiesMid.count = treeTrunks.count;
     treeCanopiesTop.count = treeTrunks.count;
     smallRocks.count = Math.max(20, Math.floor(rockIdx * config.rockDensity));
     grassTufts.count = Math.max(40, Math.floor(grassIdx * config.grassDensity));
 
     treeCanopies.castShadow = useShadows;
+    treeCanopiesMid.castShadow = useShadows;
+    treeCanopiesTop.castShadow = useShadows;
     treeTrunks.castShadow = useShadows;
     smallRocks.castShadow = useShadows;
   };

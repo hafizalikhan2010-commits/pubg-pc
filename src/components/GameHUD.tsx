@@ -7,11 +7,14 @@ import {
   Hand,
   Map as MapIcon,
   MapPin,
+  Plane,
   RotateCw,
   Settings,
   Volume2,
   VolumeX,
+  Wind,
 } from 'lucide-react';
+import { FLIGHT_CONFIG } from '../../shared/flightSystem.ts';
 import { ITEM_CATALOG } from '../../shared/items.ts';
 import type { EquippedWeaponState, MapWaypoint } from '../../shared/types.ts';
 import { WEAPON_CATALOG } from '../../shared/weapons.ts';
@@ -37,6 +40,8 @@ interface GameHUDProps {
   onSwitchWeaponSlot: (slot: 0 | 1) => void;
   onReload: () => void;
   onToggleFireMode: () => void;
+  onJumpAircraft: () => void;
+  onDeployParachute: () => void;
 }
 
 interface StickVisual {
@@ -78,6 +83,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onSwitchWeaponSlot,
   onReload,
   onToggleFireMode,
+  onJumpAircraft,
+  onDeployParachute,
 }) => {
   const [stick, setStick] = useState<StickVisual>({
     active: false,
@@ -208,6 +215,15 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         360) %
       360
     : null;
+
+  const flightPhase = telemetry.flightPhase;
+  const isGround = flightPhase === 'ground';
+  const isAirborne = !isGround;
+  const altPct = Math.max(0, Math.min(100, (telemetry.altitudeAGL / FLIGHT_CONFIG.cruiseAltitude) * 100));
+  const autoDeployPct = Math.max(
+    0,
+    Math.min(100, (FLIGHT_CONFIG.autoDeployAGL / FLIGHT_CONFIG.cruiseAltitude) * 100)
+  );
 
   return (
     <div className="fixed inset-0 z-10 pointer-events-none select-none">
@@ -389,8 +405,55 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         </div>
       </div>
 
-      {/* Center Dynamic Tactical Reticle & Hitmarker */}
-      {!telemetry.scoped && telemetry.health > 0 && (
+      {/* Aircraft Flight Banner */}
+      {flightPhase === 'aircraft' && telemetry.health > 0 && (
+        <div className="fixed inset-x-0 top-16 sm:top-4 flex justify-center px-3 pointer-events-none z-15">
+          <div className="px-3.5 py-2 rounded-xl bg-[#0e1318]/92 border border-amber-400/50 flex items-center gap-3 text-xs text-slate-100 shadow-lg">
+            <Plane className="w-4 h-4 text-amber-400 shrink-0" />
+            <div className="flex flex-col leading-tight">
+              <span className="font-semibold text-amber-200">
+                {telemetry.aircraft?.route.name ?? 'Suncrest C-48'}
+              </span>
+              <span className="font-mono-tabular text-[11px] text-slate-300">
+                ALT {telemetry.altitudeAGL}m · {telemetry.airSpeedMs} m/s · {telemetry.jumpersOnPlane} Onboard
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Airborne Vertical Altimeter (Freefall & Parachute) */}
+      {(flightPhase === 'freefall' || flightPhase === 'parachute') && telemetry.health > 0 && (
+        <div className="fixed left-3.5 sm:left-5 top-1/2 -translate-y-1/2 flex items-center gap-2 pointer-events-none z-15">
+          <div className="relative w-3 h-40 sm:h-48 rounded-full bg-[#0e1318]/90 border border-white/20 overflow-hidden">
+            <div
+              className={`absolute bottom-0 inset-x-0 transition-all duration-100 ${
+                flightPhase === 'freefall' ? 'bg-amber-400' : 'bg-emerald-400'
+              }`}
+              style={{ height: `${altPct}%` }}
+            />
+            <div
+              className="absolute inset-x-0 h-[2px] bg-red-400"
+              style={{ bottom: `${autoDeployPct}%` }}
+            />
+          </div>
+          <div className="px-2 py-1.5 rounded-lg bg-[#0e1318]/90 border border-white/15 flex flex-col gap-0.5 text-[11px] font-mono-tabular">
+            <span className="text-slate-100 font-bold text-sm leading-none">
+              {telemetry.altitudeAGL}m
+            </span>
+            <span className="text-amber-300 leading-none">
+              {telemetry.airSpeedMs} m/s
+            </span>
+            <span className="text-[9px] text-slate-400 leading-none flex items-center gap-1 pt-0.5">
+              <Wind className="w-2.5 h-2.5" />
+              {flightPhase === 'freefall' ? 'FREEFALL' : 'CANOPY'}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Center Dynamic Tactical Reticle & Hitmarker (ground combat only) */}
+      {isGround && !telemetry.scoped && telemetry.health > 0 && (
         <div className="fixed inset-0 flex items-center justify-center pointer-events-none">
           <div className="relative">
             {/* Center dot */}
@@ -469,7 +532,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       )}
 
       {/* Nearby Item Pickup & Door Interact Prompts */}
-      {(nearbyMeta || telemetry.nearbyDoor) && telemetry.health > 0 && (
+      {isGround && (nearbyMeta || telemetry.nearbyDoor) && telemetry.health > 0 && (
         <div
           className={`fixed inset-x-0 flex items-center justify-center gap-2 pointer-events-none px-4 z-15 flex-wrap ${
             useTouchOverlay ? 'bottom-32' : 'bottom-36'
@@ -508,7 +571,46 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
       {/* Bottom Center Stack: Active Weapon / Slots + HP Bar */}
       <div className="fixed inset-x-0 bottom-2.5 sm:bottom-3 flex flex-col items-center gap-1.5 pointer-events-none px-3 z-15">
-        {/* Weapon Slots & Ammo Controls */}
+        {/* Desktop Airborne Action CTA */}
+        {flightPhase === 'aircraft' && telemetry.health > 0 && (
+          <button
+            type="button"
+            disabled={!telemetry.canJumpAircraft}
+            onClick={(e) => {
+              e.stopPropagation();
+              onJumpAircraft();
+            }}
+            className="pointer-events-auto min-w-[168px] min-h-[54px] px-6 rounded-2xl bg-amber-500 hover:bg-amber-400 disabled:bg-[#1a2430] disabled:text-slate-400 border-2 border-amber-200/80 disabled:border-white/15 text-slate-950 font-display font-bold text-xl tracking-wide shadow-xl cursor-pointer transition-colors"
+          >
+            {telemetry.canJumpAircraft
+              ? useTouchOverlay
+                ? 'JUMP'
+                : 'JUMP [SPACE]'
+              : 'APPROACHING ZONE'}
+          </button>
+        )}
+
+        {flightPhase === 'freefall' && telemetry.health > 0 && telemetry.canDeployParachute && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeployParachute();
+            }}
+            className="pointer-events-auto min-w-[184px] min-h-[54px] px-6 rounded-2xl bg-emerald-500 hover:bg-emerald-400 border-2 border-emerald-200/85 text-slate-950 font-display font-bold text-xl tracking-wide shadow-xl cursor-pointer transition-colors"
+          >
+            {useTouchOverlay ? 'DEPLOY' : 'DEPLOY [SPACE]'}
+          </button>
+        )}
+
+        {flightPhase === 'parachute' && telemetry.health > 0 && (
+          <div className="px-3.5 py-1.5 rounded-xl bg-[#0e1318]/90 border border-emerald-400/45 text-xs font-medium text-emerald-200">
+            {useTouchOverlay ? 'Use left stick to steer canopy' : 'WASD to steer canopy · Mouse to look'}
+          </div>
+        )}
+
+        {/* Weapon Slots & Ammo Controls (ground combat only) */}
+        {isGround && (
         <div className="flex items-stretch gap-1.5 pointer-events-auto max-w-full overflow-x-auto">
           {([0, 1] as const).map((slotIdx) => {
             const w = telemetry.weapons[slotIdx];
@@ -584,6 +686,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* Player Status Bar (Health, Stamina, Posture) */}
         <div className="w-[216px] sm:w-[290px] rounded-xl bg-[#0e1318]/90 border border-white/12 px-3 py-1.5 flex flex-col gap-1">
@@ -623,7 +726,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             onClick={onRequestPointerLock}
             className="pointer-events-auto h-7 px-3 rounded-lg bg-[#0e1318]/86 border border-white/12 text-[11px] text-slate-300 hover:text-white transition-colors cursor-pointer"
           >
-            Click to lock mouse · LMB Fire · RMB Aim · E Door · M Map · R Reload · 1/2 Switch · V Camera · Tab Bag
+            {isAirborne
+              ? 'Click to lock mouse · Space Jump/Deploy · WASD Steer · M Map · V Camera'
+              : 'Click to lock mouse · LMB Fire · RMB Aim · E Door · M Map · R Reload · 1/2 Switch · V Camera · Tab Bag'}
           </button>
         )}
       </div>
@@ -652,7 +757,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       {/* Mobile Multi-Touch Control Layer */}
       {useTouchOverlay && (
         <>
-          {/* Left movement joystick zone */}
+          {/* Left movement / canopy steering joystick zone (hidden only inside aircraft) */}
+          {flightPhase !== 'aircraft' && (
           <div
             onPointerDown={handleMovePointerDown}
             onPointerMove={handleMovePointerMove}
@@ -687,8 +793,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
             )}
           </div>
+          )}
 
-          {/* Left secondary claw/thumb Fire trigger */}
+          {/* Left secondary claw/thumb Fire trigger (ground only) */}
+          {isGround && (
           <button
             type="button"
             aria-label="Fire weapon"
@@ -709,8 +817,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           >
             <Crosshair className="w-6 h-6" />
           </button>
+          )}
 
-          {/* Right look rotation zone */}
+          {/* Right look rotation zone (always active across aircraft, freefall, canopy, ground) */}
           <div
             onPointerDown={handleLookPointerDown}
             onPointerMove={handleLookPointerMove}
@@ -719,7 +828,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             className="fixed right-0 bottom-0 w-[56%] h-[74%] pointer-events-auto touch-none"
           />
 
-          {/* Right-side Combat & Movement Button Cluster */}
+          {/* Right-side Combat & Movement Button Cluster (ground only) */}
+          {isGround && (
           <div className="fixed right-3.5 bottom-3.5 flex flex-col items-end gap-2 pointer-events-auto z-20">
             {/* Upper row: ADS + Reload + Primary Fire */}
             <div className="flex items-center gap-2">
@@ -825,6 +935,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </button>
             </div>
           </div>
+          )}
         </>
       )}
     </div>

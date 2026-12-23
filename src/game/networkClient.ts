@@ -1,4 +1,5 @@
 import type {
+  AircraftState,
   BotConfig,
   ClientToServerMessage,
   EliminationEvent,
@@ -25,7 +26,8 @@ export interface NetworkCallbacks {
     worldItems: WorldItem[],
     targets: RangeTargetState[],
     botConfig: BotConfig,
-    openDoorIds: string[]
+    openDoorIds: string[],
+    aircraft?: AircraftState
   ) => void;
   onSnapshot: (
     players: NetPlayerState[],
@@ -33,7 +35,8 @@ export interface NetworkCallbacks {
     targets: RangeTargetState[],
     serverTime: number,
     botConfig: BotConfig,
-    openDoorIds: string[]
+    openDoorIds: string[],
+    aircraft?: AircraftState
   ) => void;
   onPlayerJoined: (player: NetPlayerState) => void;
   onPlayerLeft: (playerId: string) => void;
@@ -119,7 +122,8 @@ export class NetworkClient {
             msg.worldItems,
             msg.targets,
             msg.botConfig,
-            msg.openDoorIds ?? []
+            msg.openDoorIds ?? [],
+            msg.aircraft
           );
           break;
         case 'server:snapshot':
@@ -129,7 +133,8 @@ export class NetworkClient {
             msg.targets,
             msg.serverTime,
             msg.botConfig,
-            msg.openDoorIds ?? []
+            msg.openDoorIds ?? [],
+            msg.aircraft
           );
           break;
         case 'server:player_joined':
@@ -221,6 +226,18 @@ export class NetworkClient {
 
   public sendRespawn(): void {
     this.send({ type: 'client:respawn' });
+  }
+
+  public sendJumpAircraft(): void {
+    this.send({ type: 'client:jump_aircraft' });
+  }
+
+  public sendDeployParachute(): void {
+    this.send({ type: 'client:deploy_parachute' });
+  }
+
+  public sendStartDrop(routeIndex?: number): void {
+    this.send({ type: 'client:start_drop', routeIndex });
   }
 
   public disconnect(): void {

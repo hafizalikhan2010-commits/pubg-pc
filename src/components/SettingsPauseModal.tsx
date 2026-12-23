@@ -1,5 +1,6 @@
-import React from 'react';
-import { X } from 'lucide-react';
+import React, { useState } from 'react';
+import { Plane, X } from 'lucide-react';
+import { FLIGHT_ROUTES } from '../../shared/flightSystem.ts';
 import type {
   BotConfig,
   BotDifficulty,
@@ -31,6 +32,7 @@ interface SettingsPauseModalProps {
   onWeatherChange: (mode: WeatherMode) => void;
   autoCycle: boolean;
   onAutoCycleChange: (enabled: boolean) => void;
+  onStartDrop: (routeIndex: number) => void;
   onResume: () => void;
   onLeaveWorld: () => void;
 }
@@ -55,9 +57,11 @@ export const SettingsPauseModal: React.FC<SettingsPauseModalProps> = ({
   onWeatherChange,
   autoCycle,
   onAutoCycleChange,
+  onStartDrop,
   onResume,
   onLeaveWorld,
 }) => {
+  const [selectedRoute, setSelectedRoute] = useState(0);
   if (!open) return null;
 
   return (
@@ -81,7 +85,7 @@ export const SettingsPauseModal: React.FC<SettingsPauseModalProps> = ({
         <div className="flex flex-col gap-1.5">
           <span className="text-xs font-medium text-slate-300">Graphics Quality</span>
           <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-[#0b1015] border border-white/10">
-            {(['low', 'medium', 'high'] as GraphicsQuality[]).map((q) => (
+            {(['low', 'high', 'ultra'] as GraphicsQuality[]).map((q) => (
               <button
                 key={q}
                 type="button"
@@ -290,6 +294,43 @@ export const SettingsPauseModal: React.FC<SettingsPauseModalProps> = ({
             className="w-full accent-amber-500 cursor-pointer"
           />
         </label>
+
+        {/* Aircraft Drop / Re-Drop */}
+        <div className="flex flex-col gap-1.5 pt-1 border-t border-white/10">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-300 flex items-center gap-1.5">
+              <Plane className="w-3.5 h-3.5 text-amber-400" />
+              Aircraft Drop
+            </span>
+            <span className="text-[11px] text-amber-300 truncate max-w-[180px]">
+              {FLIGHT_ROUTES[selectedRoute]?.name}
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-[#0b1015] border border-white/10">
+            {FLIGHT_ROUTES.map((route, idx) => (
+              <button
+                key={route.id}
+                type="button"
+                onClick={() => setSelectedRoute(idx)}
+                className={`min-h-[32px] rounded-md text-[10px] font-semibold uppercase transition-colors cursor-pointer ${
+                  selectedRoute === idx
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {route.id.replace('_', '→')}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => onStartDrop(selectedRoute)}
+            className="min-h-[38px] rounded-lg bg-[#1c2a3a] hover:bg-[#25374b] border border-amber-400/45 text-amber-200 text-xs font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+          >
+            <Plane className="w-3.5 h-3.5" />
+            Board C-48 Aircraft (Re-Drop)
+          </button>
+        </div>
 
         {/* Actions */}
         <div className="grid grid-cols-2 gap-2.5 pt-1">

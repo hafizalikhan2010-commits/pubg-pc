@@ -1,6 +1,7 @@
 import {
   BOT_DIFFICULTY_PROFILES,
   BOT_PATROL_WAYPOINTS,
+  isPointClearOfObstacles,
   isSegmentClearOfObstacles,
 } from '../shared/bots.ts';
 import {
@@ -46,16 +47,23 @@ export interface BotRuntimeState {
   reactionReadyAtSec: number;
   lastDamagedById: string | null;
   lastDamagedAtSec: number;
+  lastHeardShotPos: { x: number; z: number } | null;
+  lastHeardShotAtSec: number;
   lastKnownEnemyPos: Vec3 | null;
   burstActiveUntilSec: number;
   nextBurstAtSec: number;
+  burstShotsFired: number;
   strafeSign: -1 | 1;
+  strafeActive: boolean;
   nextStrafeFlipAtSec: number;
   lastCheckPos: { x: number; z: number };
   lastCheckAtSec: number;
+  stuckCount: number;
   recoverUntilSec: number;
-  recoverDirSign: -1 | 1;
+  recoverAngle: number;
   steerBiasSign: -1 | 1;
+  steerLockUntilSec: number;
+  lockedSteerAngle: number | null;
   nextThinkAtSec: number;
   desiredYaw: number;
   desiredPitch: number;
@@ -63,19 +71,20 @@ export interface BotRuntimeState {
   desiredSprint: boolean;
   desiredAds: boolean;
   desiredJump: boolean;
-  wantsFire: boolean;
   respawnAtSec: number | null;
   inputSeq: number;
 }
 
 const STEER_OFFSETS_RAD = [
   0,
-  0.56,   // ~32 deg
-  -0.56,
-  1.12,   // ~64 deg
-  -1.12,
-  1.72,   // ~98 deg
-  -1.72,
+  0.52,   // ~30 deg
+  -0.52,
+  1.05,   // ~60 deg
+  -1.05,
+  1.57,   // ~90 deg
+  -1.57,
+  2.18,   // ~125 deg
+  -2.18,
 ];
 
 function randRange(min: number, max: number): number {
@@ -111,16 +120,23 @@ export function createBotRuntimeState(
     reactionReadyAtSec: 0,
     lastDamagedById: null,
     lastDamagedAtSec: 0,
+    lastHeardShotPos: null,
+    lastHeardShotAtSec: 0,
     lastKnownEnemyPos: null,
     burstActiveUntilSec: 0,
     nextBurstAtSec: 0,
+    burstShotsFired: 0,
     strafeSign: Math.random() < 0.5 ? -1 : 1,
-    nextStrafeFlipAtSec: nowSec + randRange(1.2, 2.5),
+    strafeActive: Math.random() < 0.5,
+    nextStrafeFlipAtSec: nowSec + randRange(1.4, 2.6),
     lastCheckPos: { x: spawnPos.x, z: spawnPos.z },
     lastCheckAtSec: nowSec,
+    stuckCount: 0,
     recoverUntilSec: 0,
-    recoverDirSign: Math.random() < 0.5 ? -1 : 1,
+    recoverAngle: initialYaw,
     steerBiasSign: Math.random() < 0.5 ? -1 : 1,
+    steerLockUntilSec: 0,
+    lockedSteerAngle: null,
     nextThinkAtSec: nowSec + staggerSec,
     desiredYaw: initialYaw,
     desiredPitch: 0,
@@ -128,7 +144,6 @@ export function createBotRuntimeState(
     desiredSprint: false,
     desiredAds: false,
     desiredJump: false,
-    wantsFire: false,
     respawnAtSec: null,
     inputSeq: 0,
   };
@@ -137,6 +152,7 @@ export function createBotRuntimeState(
 export function notifyBotDamaged(
   brain: BotRuntimeState,
   attackerId: string,
+  attackerPos: Vec3,
   nowSec: number,
   difficulty: BotDifficulty
 ): void {
@@ -144,12 +160,39 @@ export function notifyBotDamaged(
   const profile = BOT_DIFFICULTY_PROFILES[difficulty];
   brain.lastDamagedById = attackerId;
   brain.lastDamagedAtSec = nowSec;
+  brain.lastHeardShotPos = { x: attackerPos.x, z: attackerPos.z };
+  brain.lastHeardShotAtSec = nowSec;
+  // Reaction delay stays realistic even when hit (no instant 180-degree laser snap!)
   if (brain.targetEnemyId !== attackerId) {
     brain.targetEnemyId = attackerId;
-    brain.reactionReadyAtSec = nowSec + randRange(profile.reactionMinSec * 0.65, profile.reactionMaxSec * 0.85);
+    brain.burstShotsFired = 0;
+    brain.reactionReadyAtSec =
+      nowSec + randRange(profile.reactionMinSec * 0.78, profile.reactionMaxSec * 0.98);
   }
-  // Immediately re-evaluate on next tick without unfair zero-latency snap
-  brain.nextThinkAtSec = Math.min(brain.nextThinkAtSec, nowSec + 0.08);
+  brain.nextThinkAtSec = Math.min(brain.nextThinkAtSec, nowSec + 0.14);
+}
+
+/**
+ * Allows bots within hearing range to organically investigate nearby gunfights
+ * (human OR bot shots), promoting lively map-wide rotation and bot-vs-bot combat.
+ */
+export function notifyBotHeardShot(
+  brain: BotRuntimeState,
+  shooterId: string,
+  shotPos: Vec3,
+  botPos: Vec3,
+  nowSec: number,
+  difficulty: BotDifficulty
+): void {
+  if (!shooterId || shooterId === brain.id) return;
+  if (brain.behavior === 'combat') return;
+  const profile = BOT_DIFFICULTY_PROFILES[difficulty];
+  const dist = Math.hypot(shotPos.x - botPos.x, shotPos.z - botPos.z);
+  if (dist > profile.hearingRange || dist < 2) return;
+  if (!brain.lastHeardShotAtSec || nowSec - brain.lastHeardShotAtSec > 2.2) {
+    brain.lastHeardShotPos = { x: shotPos.x, z: shotPos.z };
+    brain.lastHeardShotAtSec = nowSec;
+  }
 }
 
 function getWeaponPreferredRange(state: NetPlayerState): { ideal: number; maxEngage: number } {
@@ -176,6 +219,13 @@ function getTotalAmmoForSlot(state: NetPlayerState, slot: 0 | 1): number {
   return w.ammoInMag + reserve;
 }
 
+function hasAnyUsableWeapon(state: NetPlayerState): boolean {
+  return (
+    (state.weapons[0] !== null && getTotalAmmoForSlot(state, 0) > 0) ||
+    (state.weapons[1] !== null && getTotalAmmoForSlot(state, 1) > 0)
+  );
+}
+
 function findHealItem(state: NetPlayerState): InventoryItemKind | null {
   const firstAid = state.inventory.find((i) => i.kind === 'first_aid' && i.quantity > 0);
   if (firstAid) return 'first_aid';
@@ -188,22 +238,38 @@ function findHealItem(state: NetPlayerState): InventoryItemKind | null {
   return null;
 }
 
+/**
+ * Selects a meaningful, obstacle-clear patrol waypoint favoring active travel between
+ * nearby/mid-range island zones instead of tiny local jitter or trapped spots.
+ */
 function pickNextPatrolWaypoint(brain: BotRuntimeState, pos: Vec3): { x: number; z: number } {
-  let bestIdx = Math.floor(Math.random() * BOT_PATROL_WAYPOINTS.length);
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const idx = Math.floor(Math.random() * BOT_PATROL_WAYPOINTS.length);
-    const wp = BOT_PATROL_WAYPOINTS[idx];
+  const candidates: Array<{ idx: number; wp: { x: number; z: number }; score: number }> = [];
+
+  for (let i = 0; i < BOT_PATROL_WAYPOINTS.length; i++) {
+    const wp = BOT_PATROL_WAYPOINTS[i];
+    if (brain.recentWaypointIndices.includes(i)) continue;
+    if (!isPointClearOfObstacles(wp.x, wp.z, 0.9)) continue;
     const dist = Math.hypot(wp.x - pos.x, wp.z - pos.z);
-    if (dist >= 8 && !brain.recentWaypointIndices.includes(idx)) {
-      bestIdx = idx;
-      break;
-    }
+    if (dist < 14 || dist > 165) continue;
+    // Slight preference for mid-range POIs (25-95m) so bots actually roam & encounter others
+    const idealDistScore = 1 / (1 + Math.abs(dist - 55) * 0.025);
+    candidates.push({ idx: i, wp, score: idealDistScore + Math.random() * 0.65 });
   }
-  brain.recentWaypointIndices.push(bestIdx);
-  if (brain.recentWaypointIndices.length > 3) {
+
+  let chosenIdx = -1;
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.score - a.score);
+    const pickFrom = Math.min(4, candidates.length);
+    chosenIdx = candidates[Math.floor(Math.random() * pickFrom)].idx;
+  } else {
+    chosenIdx = Math.floor(Math.random() * BOT_PATROL_WAYPOINTS.length);
+  }
+
+  brain.recentWaypointIndices.push(chosenIdx);
+  if (brain.recentWaypointIndices.length > 4) {
     brain.recentWaypointIndices.shift();
   }
-  return { ...BOT_PATROL_WAYPOINTS[bestIdx] };
+  return { ...BOT_PATROL_WAYPOINTS[chosenIdx] };
 }
 
 function findUsefulLoot(
@@ -212,7 +278,8 @@ function findUsefulLoot(
   scanRadius: number
 ): WorldItem | null {
   const hasEmptyWeaponSlot = state.weapons[0] === null || state.weapons[1] === null;
-  const activeWeapon = state.weapons[state.activeWeaponSlot];
+  const armed = hasAnyUsableWeapon(state);
+  const effectiveRadius = armed ? scanRadius : Math.max(scanRadius, 78);
   const needsHealth = state.health < state.maxHealth * 0.78;
   const healCount = state.inventory.reduce((acc, i) => {
     const m = ITEM_CATALOG[i.kind];
@@ -224,15 +291,15 @@ function findUsefulLoot(
 
   for (const item of worldItems) {
     const dist = Math.hypot(item.position.x - state.position.x, item.position.z - state.position.z);
-    if (dist > scanRadius) continue;
-    if (Math.abs(item.position.y - state.position.y) > 3.2) continue;
+    if (dist > effectiveRadius) continue;
+    if (Math.abs(item.position.y - state.position.y) > 4.2) continue;
 
     let priority = 0;
     if (isWeaponItem(item.kind)) {
       const alreadyHas =
         state.weapons[0]?.weaponId === item.kind || state.weapons[1]?.weaponId === item.kind;
       if (hasEmptyWeaponSlot && !alreadyHas) {
-        priority = activeWeapon ? 7.5 : 14;
+        priority = armed ? 7.5 : 24.0;
       }
     } else if (isAmmoItem(item.kind)) {
       const matches0 =
@@ -243,18 +310,18 @@ function findUsefulLoot(
         const curQty = state.inventory.find((i) => i.kind === item.kind)?.quantity ?? 0;
         const maxRes = AMMO_CATALOG[item.kind].maxReserve;
         if (curQty < maxRes * 0.65) {
-          priority = curQty < maxRes * 0.25 ? 8.5 : 4.5;
+          priority = curQty < maxRes * 0.25 ? 11.0 : 5.0;
         }
       }
     } else {
       const meta = ITEM_CATALOG[item.kind];
       if (meta && meta.healAmount > 0 && (needsHealth || healCount < 2)) {
-        priority = needsHealth ? 9.5 : 5.0;
+        priority = needsHealth ? 9.5 : 4.5;
       }
     }
 
     if (priority <= 0) continue;
-    const score = priority / (1 + dist * 0.08);
+    const score = priority / (1 + dist * 0.065);
     if (score > bestScore) {
       bestScore = score;
       bestItem = item;
@@ -267,10 +334,27 @@ function findUsefulLoot(
 function isEnemy(self: NetPlayerState, other: NetPlayerState): boolean {
   if (self.id === other.id) return false;
   if (other.health <= 0) return false;
+  if ((other.flightPhase ?? 'ground') !== 'ground') return false;
   if (self.teamId && other.teamId && self.teamId === other.teamId) {
     return false;
   }
   return true;
+}
+
+function isWithinVisionCone(
+  self: NetPlayerState,
+  target: NetPlayerState,
+  fovDeg: number
+): boolean {
+  const dx = target.position.x - self.position.x;
+  const dz = target.position.z - self.position.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 5.2) return true; // close footsteps / peripheral awareness
+  const fwdX = -Math.sin(self.yaw);
+  const fwdZ = -Math.cos(self.yaw);
+  const dot = (dx * fwdX + dz * fwdZ) / dist;
+  const minDot = Math.cos(((fovDeg * 0.5) * Math.PI) / 180);
+  return dot >= minDot;
 }
 
 function hasLineOfSight(
@@ -285,7 +369,7 @@ function hasLineOfSight(
   };
   const aimPos: Vec3 = {
     x: target.position.x,
-    y: target.position.y + (target.crouching ? 0.9 : 1.25),
+    y: target.position.y + (target.crouching ? 0.85 : 1.18),
     z: target.position.z,
   };
   const dx = aimPos.x - origin.x;
@@ -298,21 +382,49 @@ function hasLineOfSight(
     self.id,
     origin,
     { x: dx / dist, y: dy / dist, z: dz / dist },
-    dist + 0.5
+    dist + 0.4
   );
   if (!hit) return true;
   return hit.entityId === target.id;
 }
 
 /**
- * Computes an obstacle-aware steering direction around static buildings, walls,
- * containers, and coastal boulders using lightweight analytical whiskers.
+ * Samples 12 radial escape directions and returns the angle with the longest obstacle-clear run.
+ * Used for smooth, non-oscillating wall/corner recovery.
+ */
+function findBestEscapeAngle(pos: Vec3, fallbackSign: -1 | 1, currentYaw: number): number {
+  let bestAngle = wrapAngleRad(currentYaw + fallbackSign * Math.PI * 0.72);
+  let bestClear = -1;
+
+  for (let i = 0; i < 12; i++) {
+    const ang = (i / 12) * Math.PI * 2;
+    let clearDist = 0;
+    for (let d = 1.0; d <= 5.0; d += 1.0) {
+      if (isSegmentClearOfObstacles(pos.x, pos.z, pos.x + Math.sin(ang) * d, pos.z + Math.cos(ang) * d, 0.52, 0.5)) {
+        clearDist = d;
+      } else {
+        break;
+      }
+    }
+    const score = clearDist + Math.random() * 0.25;
+    if (score > bestClear) {
+      bestClear = score;
+      bestAngle = ang;
+    }
+  }
+  return bestAngle;
+}
+
+/**
+ * Computes a smooth, hysteresis-stabilized obstacle avoidance vector around static structures.
+ * Commits to a detour direction for 0.65-1.0s so bots glide around walls instead of shaking.
  */
 function computeSteeredDirection(
   brain: BotRuntimeState,
   pos: Vec3,
   goalX: number,
-  goalZ: number
+  goalZ: number,
+  nowSec: number
 ): { x: number; z: number; blockedAll: boolean } {
   const dx = goalX - pos.x;
   const dz = goalZ - pos.z;
@@ -320,23 +432,38 @@ function computeSteeredDirection(
   if (dist < 0.15) return { x: 0, z: 0, blockedAll: false };
 
   const baseAngle = Math.atan2(dx, dz);
-  const probeDist = Math.min(4.0, Math.max(1.8, dist));
+  const probeDist = Math.min(4.4, Math.max(2.0, dist));
 
-  // First try straight line
+  // If straight line is completely clear, clear any detour lock and glide directly
   if (
     isSegmentClearOfObstacles(
       pos.x,
       pos.z,
       pos.x + Math.sin(baseAngle) * probeDist,
       pos.z + Math.cos(baseAngle) * probeDist,
-      0.58,
+      0.56,
       0.6
     )
   ) {
+    brain.lockedSteerAngle = null;
+    brain.steerLockUntilSec = 0;
     return { x: dx / dist, z: dz / dist, blockedAll: false };
   }
 
-  // Test diagonal/lateral whiskers, preferring brain.steerBiasSign to avoid jitter
+  // Keep current committed detour angle while valid to eliminate left/right oscillation
+  if (brain.lockedSteerAngle !== null && nowSec < brain.steerLockUntilSec) {
+    const lx = pos.x + Math.sin(brain.lockedSteerAngle) * probeDist;
+    const lz = pos.z + Math.cos(brain.lockedSteerAngle) * probeDist;
+    if (isSegmentClearOfObstacles(pos.x, pos.z, lx, lz, 0.5, 0.6)) {
+      return {
+        x: Math.sin(brain.lockedSteerAngle),
+        z: Math.cos(brain.lockedSteerAngle),
+        blockedAll: false,
+      };
+    }
+  }
+
+  // Evaluate angled whiskers preferring the bot's committed bias sign on ties
   const orderedOffsets = STEER_OFFSETS_RAD.slice(1).sort((a, b) => {
     const absDiff = Math.abs(a) - Math.abs(b);
     if (Math.abs(absDiff) > 0.05) return absDiff;
@@ -344,15 +471,18 @@ function computeSteeredDirection(
   });
 
   for (const offset of orderedOffsets) {
-    const candAngle = baseAngle + offset;
+    const candAngle = wrapAngleRad(baseAngle + offset);
     const cx = pos.x + Math.sin(candAngle) * probeDist;
     const cz = pos.z + Math.cos(candAngle) * probeDist;
-    if (isSegmentClearOfObstacles(pos.x, pos.z, cx, cz, 0.56, 0.6)) {
+    if (isSegmentClearOfObstacles(pos.x, pos.z, cx, cz, 0.52, 0.6)) {
       brain.steerBiasSign = offset >= 0 ? 1 : -1;
+      brain.lockedSteerAngle = candAngle;
+      brain.steerLockUntilSec = nowSec + 0.72;
       return { x: Math.sin(candAngle), z: Math.cos(candAngle), blockedAll: false };
     }
   }
 
+  brain.lockedSteerAngle = null;
   return { x: 0, z: 0, blockedAll: true };
 }
 
@@ -371,7 +501,6 @@ export function updateBotBrain(
 ): PlayerInputPacket {
   const profile = BOT_DIFFICULTY_PROFILES[difficulty];
   brain.desiredJump = false;
-  brain.wantsFire = false;
 
   if (state.health <= 0) {
     return {
@@ -390,30 +519,41 @@ export function updateBotBrain(
     };
   }
 
-  // Stuck detection & recovery check (runs continuously every ~0.95s)
-  if (nowSec - brain.lastCheckAtSec >= 0.95) {
+  // Stuck detection & smooth escape recovery (runs every ~1.1s)
+  if (nowSec - brain.lastCheckAtSec >= 1.1) {
     const moved = Math.hypot(
       state.position.x - brain.lastCheckPos.x,
       state.position.z - brain.lastCheckPos.z
     );
-    const tryingToMove = brain.moveTargetDir !== null && brain.behavior !== 'combat';
-    if (tryingToMove && moved < 0.55) {
+    const tryingToMove =
+      brain.moveTargetDir !== null &&
+      brain.behavior !== 'combat' &&
+      brain.behavior !== 'heal';
+    if (tryingToMove && moved < 0.75) {
+      brain.stuckCount++;
       brain.behavior = 'recover';
-      brain.recoverUntilSec = nowSec + 0.9;
-      brain.recoverDirSign = (brain.recoverDirSign * -1) as -1 | 1;
-      brain.steerBiasSign = brain.recoverDirSign;
-      brain.waypoint = pickNextPatrolWaypoint(brain, state.position);
+      brain.recoverUntilSec = nowSec + (brain.stuckCount > 1 ? 1.25 : 0.9);
+      brain.recoverAngle = findBestEscapeAngle(state.position, brain.steerBiasSign, state.yaw);
+      brain.steerBiasSign = (brain.steerBiasSign * -1) as -1 | 1;
+      brain.lockedSteerAngle = null;
+      brain.steerLockUntilSec = 0;
       brain.desiredJump = true;
+      if (brain.stuckCount >= 2) {
+        brain.waypoint = pickNextPatrolWaypoint(brain, state.position);
+        brain.stuckCount = 0;
+      }
+    } else if (moved >= 1.2) {
+      brain.stuckCount = 0;
     }
     brain.lastCheckPos = { x: state.position.x, z: state.position.z };
     brain.lastCheckAtSec = nowSec;
   }
 
-  // Staggered strategic decision update (keeps mobile server CPU overhead low)
+  // Staggered strategic decision update (keeps server CPU lean & eliminates twitching)
   if (nowSec >= brain.nextThinkAtSec) {
     brain.nextThinkAtSec = nowSec + profile.decisionIntervalSec;
 
-    // 1. Switch to non-empty weapon if current weapon is dry
+    // 1. Switch to non-empty weapon if active weapon is dry
     const activeWep = state.weapons[state.activeWeaponSlot];
     const activeTotalAmmo = getTotalAmmoForSlot(state, state.activeWeaponSlot);
     if (!activeWep || activeTotalAmmo === 0) {
@@ -423,18 +563,22 @@ export function updateBotBrain(
       }
     }
 
-    // 2. Reload when mag is empty (or low when out of combat)
+    // 2. Reload when mag is empty (or low outside combat)
     if (activeWep && !state.isReloading) {
       const spec = WEAPON_CATALOG[activeWep.weaponId];
       const reserve = state.inventory.find((i) => i.kind === spec.ammoKind)?.quantity ?? 0;
-      if (reserve > 0 && (activeWep.ammoInMag === 0 || (brain.behavior !== 'combat' && activeWep.ammoInMag < spec.magSize * 0.45))) {
+      if (
+        reserve > 0 &&
+        (activeWep.ammoInMag === 0 ||
+          (brain.behavior !== 'combat' && activeWep.ammoInMag < spec.magSize * 0.45))
+      ) {
         callbacks.reload(state.id);
       }
     }
 
-    // 3. Scan for visible enemies (bots AND humans treated symmetrically by teamId)
+    // 3. Scan for visible enemies (bots AND humans treated strictly symmetrically!)
     let closestEnemy: NetPlayerState | null = null;
-    let closestDist = Infinity;
+    let closestScore = Infinity;
 
     for (const entity of callbacks.getAllEntities()) {
       if (!isEnemy(state, entity.state)) continue;
@@ -443,16 +587,20 @@ export function updateBotBrain(
         entity.state.position.z - state.position.z
       );
       const recentlyHitBy =
-        brain.lastDamagedById === entity.id && nowSec - brain.lastDamagedAtSec < 5.0;
-      const detectRange = recentlyHitBy ? profile.visionRange + 16 : profile.visionRange;
+        brain.lastDamagedById === entity.id && nowSec - brain.lastDamagedAtSec < 4.5;
+      const detectRange = recentlyHitBy ? profile.visionRange + 10 : profile.visionRange;
       if (dist > detectRange) continue;
+
+      // Enforce realistic forward vision cone unless the bot was recently hit by this attacker
+      if (!recentlyHitBy && !isWithinVisionCone(state, entity.state, profile.visionFovDeg)) {
+        continue;
+      }
 
       if (!hasLineOfSight(physics, state, entity.state)) continue;
 
-      // Slight preference if they recently damaged this bot, otherwise strictly closest
-      const effectiveScore = recentlyHitBy ? dist * 0.72 : dist;
-      if (effectiveScore < closestDist) {
-        closestDist = effectiveScore;
+      const effectiveScore = recentlyHitBy ? dist * 0.85 : dist;
+      if (effectiveScore < closestScore) {
+        closestScore = effectiveScore;
         closestEnemy = entity.state;
       }
     }
@@ -463,30 +611,39 @@ export function updateBotBrain(
       getTotalAmmoForSlot(state, state.activeWeaponSlot) > 0;
     const healKind = findHealItem(state);
 
-    // 4. Recovery override when stuck
+    // 4. Recovery override — face & run straight along best escape vector (no wall-strafing!)
     if (nowSec < brain.recoverUntilSec) {
       brain.behavior = 'recover';
-      const perpAngle = state.yaw + brain.recoverDirSign * (Math.PI * 0.5);
-      brain.moveTargetDir = { x: Math.sin(perpAngle), z: Math.cos(perpAngle) };
-      brain.desiredSprint = true;
       brain.desiredAds = false;
-    } else if (state.health <= profile.healThresholdHp && healKind && (!closestEnemy || closestDist > 12)) {
-      // 5. Heal when hurt and not point-blank flanked
+      brain.desiredSprint = true;
+      const escX = Math.sin(brain.recoverAngle);
+      const escZ = Math.cos(brain.recoverAngle);
+      brain.moveTargetDir = { x: escX, z: escZ };
+      brain.desiredYaw = Math.atan2(-escX, -escZ);
+      brain.desiredPitch = 0;
+    } else if (
+      state.health <= profile.healThresholdHp &&
+      healKind &&
+      (!closestEnemy || closestScore > 12)
+    ) {
+      // 5. Heal when hurt and safe
       brain.behavior = 'heal';
       brain.desiredAds = false;
       brain.desiredSprint = false;
       brain.moveTargetDir = closestEnemy
         ? {
-            x: (state.position.x - closestEnemy.position.x) / Math.max(1, closestDist),
-            z: (state.position.z - closestEnemy.position.z) / Math.max(1, closestDist),
+            x: (state.position.x - closestEnemy.position.x) / Math.max(1, closestScore),
+            z: (state.position.z - closestEnemy.position.z) / Math.max(1, closestScore),
           }
         : null;
       callbacks.useItem(state.id, healKind);
     } else if (closestEnemy && hasUsableWeapon) {
-      // 6. Combat state
+      // 6. Fair Combat state
       if (brain.targetEnemyId !== closestEnemy.id) {
         brain.targetEnemyId = closestEnemy.id;
-        brain.reactionReadyAtSec = nowSec + randRange(profile.reactionMinSec, profile.reactionMaxSec);
+        brain.burstShotsFired = 0;
+        brain.reactionReadyAtSec =
+          nowSec + randRange(profile.reactionMinSec, profile.reactionMaxSec);
         brain.burstActiveUntilSec = 0;
         brain.nextBurstAtSec = brain.reactionReadyAtSec;
       }
@@ -497,7 +654,7 @@ export function updateBotBrain(
       const dz = closestEnemy.position.z - state.position.z;
       const dy =
         closestEnemy.position.y +
-        (closestEnemy.crouching ? 0.85 : 1.18) -
+        (closestEnemy.crouching ? 0.85 : 1.15) -
         (state.position.y + PLAYER_PHYSICS.eyeOffsetStand);
       const horiz = Math.max(0.1, Math.hypot(dx, dz));
 
@@ -505,34 +662,40 @@ export function updateBotBrain(
       brain.desiredPitch = Math.max(-0.9, Math.min(0.9, Math.atan2(dy, horiz)));
       brain.desiredAds = horiz > 11;
 
+      // Decide strafe direction & active flag only once per 1.4-2.6s (stops micro-shaking!)
       if (nowSec >= brain.nextStrafeFlipAtSec) {
         brain.strafeSign = (brain.strafeSign * -1) as -1 | 1;
-        brain.nextStrafeFlipAtSec = nowSec + randRange(0.9, 2.0);
+        brain.strafeActive = Math.random() < profile.strafeChance;
+        brain.nextStrafeFlipAtSec = nowSec + randRange(1.4, 2.6);
       }
 
-      // Tactical spacing + obstacle-aware strafing
       let radial = 0;
       if (horiz > activeRange.ideal * 1.25) radial = 0.85;
       else if (horiz < activeRange.ideal * 0.55) radial = -0.65;
 
-      const doStrafe = Math.random() < profile.strafeChance;
       const toX = dx / horiz;
       const toZ = dz / horiz;
       const rightX = -toZ;
       const rightZ = toX;
 
-      const goalX = state.position.x + toX * radial * 3.0 + rightX * (doStrafe ? brain.strafeSign * 2.8 : 0);
-      const goalZ = state.position.z + toZ * radial * 3.0 + rightZ * (doStrafe ? brain.strafeSign * 2.8 : 0);
-      const steered = computeSteeredDirection(brain, state.position, goalX, goalZ);
-      brain.moveTargetDir = steered.blockedAll ? null : { x: steered.x, z: steered.z };
+      if (radial === 0 && !brain.strafeActive) {
+        brain.moveTargetDir = null;
+      } else {
+        const goalX =
+          state.position.x + toX * radial * 3.2 + rightX * (brain.strafeActive ? brain.strafeSign * 2.8 : 0);
+        const goalZ =
+          state.position.z + toZ * radial * 3.2 + rightZ * (brain.strafeActive ? brain.strafeSign * 2.8 : 0);
+        const steered = computeSteeredDirection(brain, state.position, goalX, goalZ, nowSec);
+        brain.moveTargetDir = steered.blockedAll ? null : { x: steered.x, z: steered.z };
+      }
       brain.desiredSprint = horiz > activeRange.maxEngage * 0.9;
     } else {
-      // No immediate visible target
+      // No visible target right now
       brain.targetEnemyId = null;
       brain.desiredAds = false;
       brain.desiredPitch = 0;
 
-      // 7. Loot nearby useful equipment
+      // 7. Loot useful items (prioritizes finding a weapon immediately if unarmed!)
       const loot = findUsefulLoot(state, callbacks.getWorldItems(), profile.lootScanRadius);
       if (loot) {
         brain.behavior = 'loot';
@@ -540,28 +703,52 @@ export function updateBotBrain(
           loot.position.x - state.position.x,
           loot.position.z - state.position.z
         );
-        if (distLoot <= ITEM_PICKUP_RADIUS + 0.2) {
+        if (distLoot <= ITEM_PICKUP_RADIUS + 0.25) {
           callbacks.pickupItem(state.id, loot.id);
           brain.moveTargetDir = null;
           brain.desiredSprint = false;
         } else {
-          const steered = computeSteeredDirection(brain, state.position, loot.position.x, loot.position.z);
+          const steered = computeSteeredDirection(
+            brain,
+            state.position,
+            loot.position.x,
+            loot.position.z,
+            nowSec
+          );
           if (steered.blockedAll) {
             brain.behavior = 'recover';
-            brain.recoverUntilSec = nowSec + 0.7;
+            brain.recoverUntilSec = nowSec + 0.85;
+            brain.recoverAngle = findBestEscapeAngle(state.position, brain.steerBiasSign, state.yaw);
+            brain.desiredYaw = Math.atan2(-Math.sin(brain.recoverAngle), -Math.cos(brain.recoverAngle));
             brain.desiredJump = true;
           } else {
             brain.moveTargetDir = { x: steered.x, z: steered.z };
             brain.desiredYaw = Math.atan2(-steered.x, -steered.z);
-            brain.desiredSprint = distLoot > 5;
+            brain.desiredSprint = distLoot > 4.5;
           }
         }
       } else {
-        // 8. Explore / Patrol across waypoints
+        // 8. Explore / Roam toward heard gunfire OR meaningful POI patrol waypoints
         brain.behavior = 'patrol';
         if (
+          hasUsableWeapon &&
+          brain.lastHeardShotPos &&
+          nowSec - brain.lastHeardShotAtSec < 7.0
+        ) {
+          const dHeard = Math.hypot(
+            brain.lastHeardShotPos.x - state.position.x,
+            brain.lastHeardShotPos.z - state.position.z
+          );
+          if (dHeard > 6.5) {
+            brain.waypoint = { ...brain.lastHeardShotPos };
+          } else {
+            brain.lastHeardShotPos = null;
+          }
+        }
+
+        if (
           !brain.waypoint ||
-          Math.hypot(brain.waypoint.x - state.position.x, brain.waypoint.z - state.position.z) < 2.4
+          Math.hypot(brain.waypoint.x - state.position.x, brain.waypoint.z - state.position.z) < 3.2
         ) {
           brain.waypoint = pickNextPatrolWaypoint(brain, state.position);
         }
@@ -569,14 +756,17 @@ export function updateBotBrain(
           brain,
           state.position,
           brain.waypoint.x,
-          brain.waypoint.z
+          brain.waypoint.z,
+          nowSec
         );
         if (steered.blockedAll) {
           brain.behavior = 'recover';
-          brain.recoverUntilSec = nowSec + 0.85;
+          brain.recoverUntilSec = nowSec + 0.95;
+          brain.recoverAngle = findBestEscapeAngle(state.position, brain.steerBiasSign, state.yaw);
+          brain.desiredYaw = Math.atan2(-Math.sin(brain.recoverAngle), -Math.cos(brain.recoverAngle));
           brain.waypoint = pickNextPatrolWaypoint(brain, state.position);
           brain.desiredJump = true;
-          brain.moveTargetDir = null;
+          brain.moveTargetDir = { x: Math.sin(brain.recoverAngle), z: Math.cos(brain.recoverAngle) };
         } else {
           brain.moveTargetDir = { x: steered.x, z: steered.z };
           brain.desiredYaw = Math.atan2(-steered.x, -steered.z);
@@ -586,7 +776,7 @@ export function updateBotBrain(
     }
   }
 
-  // Smooth yaw/pitch turning toward desired orientation (no instant robotic snapping)
+  // Smooth yaw/pitch turning toward desired orientation
   const turnStep = profile.turnSpeedRadPerSec * tickDt;
   const nextYaw = moveAngleToward(state.yaw, brain.desiredYaw, turnStep);
   const nextPitch = moveAngleToward(state.pitch, brain.desiredPitch, turnStep * 0.9);
@@ -610,23 +800,27 @@ export function updateBotBrain(
     }
   }
 
-  // Combat burst firing (strictly respects reaction delay, turn alignment, and difficulty accuracy)
+  // Balanced combat burst firing (reaction delay, first-shot miss bias, burst pacing)
   if (brain.behavior === 'combat' && brain.targetEnemyId && nowSec >= brain.reactionReadyAtSec) {
     const activeWep = state.weapons[state.activeWeaponSlot];
     if (activeWep && activeWep.ammoInMag > 0 && !state.isReloading) {
       const yawErr = Math.abs(wrapAngleRad(brain.desiredYaw - nextYaw));
-      if (yawErr < 0.24) {
+      if (yawErr < 0.22) {
         if (nowSec >= brain.nextBurstAtSec && nowSec > brain.burstActiveUntilSec) {
           brain.burstActiveUntilSec = nowSec + randRange(profile.burstMinSec, profile.burstMaxSec);
           brain.nextBurstAtSec =
             brain.burstActiveUntilSec +
             randRange(profile.burstCooldownMinSec, profile.burstCooldownMaxSec);
+          brain.burstShotsFired = 0;
         }
         if (nowSec <= brain.burstActiveUntilSec) {
-          const errRad = (profile.aimErrorDeg * Math.PI) / 180;
+          const isOpeningShot = brain.burstShotsFired === 0;
+          const errDeg = isOpeningShot ? profile.firstShotMissDeg : profile.aimErrorDeg;
+          const errRad = (errDeg * Math.PI) / 180;
           const shotYaw = nextYaw + (Math.random() - 0.5) * 2 * errRad;
-          const shotPitch = nextPitch + (Math.random() - 0.5) * 1.6 * errRad;
+          const shotPitch = nextPitch + (Math.random() - 0.5) * 1.5 * errRad;
           callbacks.fire(state.id, shotYaw, shotPitch, brain.desiredAds);
+          brain.burstShotsFired++;
         }
       }
     }
