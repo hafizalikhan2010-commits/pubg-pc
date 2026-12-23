@@ -24,14 +24,16 @@ export interface NetworkCallbacks {
     players: NetPlayerState[],
     worldItems: WorldItem[],
     targets: RangeTargetState[],
-    botConfig: BotConfig
+    botConfig: BotConfig,
+    openDoorIds: string[]
   ) => void;
   onSnapshot: (
     players: NetPlayerState[],
     worldItems: WorldItem[],
     targets: RangeTargetState[],
     serverTime: number,
-    botConfig: BotConfig
+    botConfig: BotConfig,
+    openDoorIds: string[]
   ) => void;
   onPlayerJoined: (player: NetPlayerState) => void;
   onPlayerLeft: (playerId: string) => void;
@@ -116,7 +118,8 @@ export class NetworkClient {
             msg.players,
             msg.worldItems,
             msg.targets,
-            msg.botConfig
+            msg.botConfig,
+            msg.openDoorIds ?? []
           );
           break;
         case 'server:snapshot':
@@ -125,7 +128,8 @@ export class NetworkClient {
             msg.worldItems,
             msg.targets,
             msg.serverTime,
-            msg.botConfig
+            msg.botConfig,
+            msg.openDoorIds ?? []
           );
           break;
         case 'server:player_joined':
@@ -177,6 +181,10 @@ export class NetworkClient {
 
   public sendInput(input: PlayerInputPacket): void {
     this.send({ type: 'client:input', input });
+  }
+
+  public sendToggleDoor(doorId: string): void {
+    this.send({ type: 'client:toggle_door', doorId });
   }
 
   public sendPickup(itemId: string): void {

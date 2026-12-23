@@ -2,18 +2,22 @@ import React, { useRef, useState } from 'react';
 import {
   Backpack,
   Crosshair,
+  DoorOpen,
   Eye,
   Hand,
+  Map as MapIcon,
+  MapPin,
   RotateCw,
   Settings,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { ITEM_CATALOG } from '../../shared/items.ts';
-import type { EquippedWeaponState } from '../../shared/types.ts';
+import type { EquippedWeaponState, MapWaypoint } from '../../shared/types.ts';
 import { WEAPON_CATALOG } from '../../shared/weapons.ts';
 import type { HudTelemetry } from '../game/GameEngine.ts';
 import type { InputManager } from '../game/inputManager.ts';
+import { MinimapWidget } from './TacticalMap.tsx';
 
 interface GameHUDProps {
   telemetry: HudTelemetry;
@@ -21,9 +25,12 @@ interface GameHUDProps {
   useTouchOverlay: boolean;
   muted: boolean;
   inventoryOpen: boolean;
+  waypoint: MapWaypoint | null;
   onToggleMute: () => void;
   onToggleInventory: () => void;
+  onOpenMap: () => void;
   onPickupNearest: () => void;
+  onToggleDoor: () => void;
   onRespawn: () => void;
   onOpenSettings: () => void;
   onRequestPointerLock: () => void;
@@ -59,9 +66,12 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   useTouchOverlay,
   muted,
   inventoryOpen,
+  waypoint,
   onToggleMute,
   onToggleInventory,
+  onOpenMap,
   onPickupNearest,
+  onToggleDoor,
   onRespawn,
   onOpenSettings,
   onRequestPointerLock,
@@ -189,6 +199,16 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   const spreadOffset = Math.max(6, Math.min(44, Math.round(telemetry.crosshairSpread)));
   const hit = telemetry.hitFeedback;
 
+  const wpDist = waypoint
+    ? Math.round(Math.hypot(waypoint.x - telemetry.coords.x, waypoint.z - telemetry.coords.z))
+    : null;
+  const wpBearing = waypoint
+    ? (((Math.atan2(waypoint.x - telemetry.coords.x, -(waypoint.z - telemetry.coords.z)) * 180) /
+        Math.PI) +
+        360) %
+      360
+    : null;
+
   return (
     <div className="fixed inset-0 z-10 pointer-events-none select-none">
       {/* Sniper Scope Overlay */}
@@ -236,44 +256,71 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
       {/* Top Perimeter HUD Bar */}
       <div className="relative z-10 flex items-start justify-between px-3 sm:px-5 pt-2.5 sm:pt-3.5 gap-2">
-        {/* Top-Left: Compass, Camera Toggle, Bag Button */}
-        <div className="flex items-center gap-2 pointer-events-auto">
-          <div className="h-10 px-3 rounded-lg bg-[#0e1318]/88 border border-white/12 flex items-center gap-2 text-xs text-slate-100">
-            <span className="font-mono-tabular font-semibold text-amber-400">
-              {String(telemetry.headingDeg).padStart(3, '0')}° {headingLabel(telemetry.headingDeg)}
-            </span>
-            <span className="text-slate-500 hidden sm:inline" aria-hidden="true">
-              ·
-            </span>
-            <span className="font-mono-tabular text-slate-300 hidden sm:inline">
-              {telemetry.coords.x}, {telemetry.coords.z}
-            </span>
+        {/* Top-Left: Compass, Region, Camera Toggle, Bag & Map */}
+        <div className="flex flex-col items-start gap-1.5 pointer-events-auto max-w-[66vw]">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="h-9 sm:h-10 px-2.5 sm:px-3 rounded-lg bg-[#0e1318]/90 border border-white/12 flex items-center gap-2 text-xs text-slate-100">
+              <span className="font-mono-tabular font-semibold text-amber-400">
+                {String(telemetry.headingDeg).padStart(3, '0')}° {headingLabel(telemetry.headingDeg)}
+              </span>
+              <span className="text-slate-500 hidden md:inline" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-semibold text-slate-100 hidden md:inline truncate max-w-[140px]">
+                {telemetry.locationName}
+              </span>
+              <span className="text-slate-500 hidden lg:inline" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-mono-tabular text-slate-300 hidden lg:inline">
+                {telemetry.coords.x}, {telemetry.coords.z}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={handlePerspectiveToggle}
+              className="min-w-[44px] h-9 sm:h-10 px-2.5 sm:px-3 rounded-lg bg-[#0e1318]/90 hover:bg-[#172029] border border-white/15 flex items-center gap-1.5 text-xs font-semibold text-slate-100 transition-colors cursor-pointer whitespace-nowrap"
+              title="Switch Camera (V)"
+            >
+              <Eye className="w-3.5 h-3.5 text-amber-400" />
+              <span>{telemetry.perspective.toUpperCase()}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleInventory}
+              className={`min-w-[44px] h-9 sm:h-10 px-2.5 sm:px-3 rounded-lg border flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                inventoryOpen
+                  ? 'bg-amber-500 text-slate-950 border-amber-300'
+                  : 'bg-[#0e1318]/90 hover:bg-[#172029] text-slate-100 border-white/15'
+              }`}
+              title="Open Backpack (Tab / I)"
+            >
+              <Backpack className="w-3.5 h-3.5" />
+              <span>Bag</span>
+              <span className="font-mono-tabular">({totalItemCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenMap}
+              className="min-w-[44px] h-9 sm:h-10 px-2.5 sm:px-3 rounded-lg bg-[#0e1318]/90 hover:bg-[#172029] border border-white/15 flex items-center gap-1.5 text-xs font-semibold text-slate-100 transition-colors cursor-pointer whitespace-nowrap"
+              title="Open Island Map (M)"
+            >
+              <MapIcon className="w-3.5 h-3.5 text-sky-400" />
+              <span className="hidden sm:inline">Map</span>
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={handlePerspectiveToggle}
-            className="min-w-[44px] h-10 px-3 rounded-lg bg-[#0e1318]/88 hover:bg-[#172029] border border-white/15 flex items-center gap-1.5 text-xs font-semibold text-slate-100 transition-colors cursor-pointer whitespace-nowrap"
-            title="Switch Camera (V)"
-          >
-            <Eye className="w-3.5 h-3.5 text-amber-400" />
-            <span>{telemetry.perspective.toUpperCase()}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleInventory}
-            className={`min-w-[44px] h-10 px-3 rounded-lg border flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-              inventoryOpen
-                ? 'bg-amber-500 text-slate-950 border-amber-300'
-                : 'bg-[#0e1318]/88 hover:bg-[#172029] text-slate-100 border-white/15'
-            }`}
-            title="Open Backpack (Tab / I)"
-          >
-            <Backpack className="w-3.5 h-3.5" />
-            <span>Bag</span>
-            <span className="font-mono-tabular">({totalItemCount})</span>
-          </button>
+          {waypoint && wpDist !== null && wpBearing !== null && (
+            <div className="px-2.5 py-1 rounded-md bg-[#0e1318]/88 border border-sky-400/40 flex items-center gap-1.5 text-[11px] font-mono-tabular text-sky-200 pointer-events-none">
+              <MapPin className="w-3 h-3 text-sky-400 shrink-0" />
+              <span>
+                {waypoint.label ?? 'Pin'} · {wpDist}m {headingLabel(wpBearing)}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Top-Right: Bots, Telemetry & Settings */}
@@ -314,23 +361,31 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             </button>
           </div>
 
-          {/* Compact Elimination Feed */}
-          {telemetry.killFeed.length > 0 && (
-            <div className="flex flex-col items-end gap-1 pointer-events-none">
-              {telemetry.killFeed.map((ev) => (
-                <div
-                  key={ev.id}
-                  className="px-2.5 py-1 rounded-md bg-[#0e1318]/84 border border-white/10 text-[11px] flex items-center gap-1.5"
-                >
-                  <span className="font-semibold text-amber-300">{ev.killerName}</span>
-                  <span className="text-slate-400">
-                    {ev.headshot ? 'HS' : 'KO'}
-                  </span>
-                  <span className="font-semibold text-slate-100">{ev.victimName}</span>
-                </div>
-              ))}
-            </div>
-          )}
+          <div className="flex items-start gap-2">
+            {/* Compact Elimination Feed beside minimap */}
+            {telemetry.killFeed.length > 0 && (
+              <div className="flex flex-col items-end gap-1 pointer-events-none">
+                {telemetry.killFeed.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="px-2.5 py-1 rounded-md bg-[#0e1318]/88 border border-white/10 text-[11px] flex items-center gap-1.5"
+                  >
+                    <span className="font-semibold text-amber-300">{ev.killerName}</span>
+                    <span className="text-slate-400">
+                      {ev.headshot ? 'HS' : 'KO'}
+                    </span>
+                    <span className="font-semibold text-slate-100">{ev.victimName}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <MinimapWidget
+              telemetry={telemetry}
+              waypoint={waypoint}
+              onExpand={onOpenMap}
+            />
+          </div>
         </div>
       </div>
 
@@ -413,23 +468,41 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         </div>
       )}
 
-      {/* Nearby Item Pickup Prompt */}
-      {nearbyMeta && telemetry.health > 0 && (
+      {/* Nearby Item Pickup & Door Interact Prompts */}
+      {(nearbyMeta || telemetry.nearbyDoor) && telemetry.health > 0 && (
         <div
-          className={`fixed inset-x-0 flex justify-center pointer-events-none px-4 z-15 ${
+          className={`fixed inset-x-0 flex items-center justify-center gap-2 pointer-events-none px-4 z-15 flex-wrap ${
             useTouchOverlay ? 'bottom-32' : 'bottom-36'
           }`}
         >
-          <button
-            type="button"
-            onClick={onPickupNearest}
-            className="pointer-events-auto min-h-[44px] px-4 rounded-xl bg-[#0e1318]/92 hover:bg-[#18212b] border border-amber-400/60 flex items-center gap-2.5 text-xs sm:text-sm font-semibold text-slate-100 shadow-lg cursor-pointer"
-          >
-            <Hand className="w-4 h-4 text-amber-400" />
-            <span>
-              {useTouchOverlay ? `Pick Up · ${nearbyMeta.name}` : `[F] Pick Up ${nearbyMeta.name}`}
-            </span>
-          </button>
+          {telemetry.nearbyDoor && (
+            <button
+              type="button"
+              onClick={onToggleDoor}
+              className="pointer-events-auto min-h-[44px] px-4 rounded-xl bg-[#0e1318]/92 hover:bg-[#18212b] border border-sky-400/60 flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-100 shadow-lg cursor-pointer"
+            >
+              <DoorOpen className="w-4 h-4 text-sky-400" />
+              <span>
+                {useTouchOverlay
+                  ? telemetry.nearbyDoor.isOpen
+                    ? 'Close Door'
+                    : 'Open Door'
+                  : `[E] ${telemetry.nearbyDoor.isOpen ? 'Close Door' : 'Open Door'}`}
+              </span>
+            </button>
+          )}
+          {nearbyMeta && (
+            <button
+              type="button"
+              onClick={onPickupNearest}
+              className="pointer-events-auto min-h-[44px] px-4 rounded-xl bg-[#0e1318]/92 hover:bg-[#18212b] border border-amber-400/60 flex items-center gap-2.5 text-xs sm:text-sm font-semibold text-slate-100 shadow-lg cursor-pointer"
+            >
+              <Hand className="w-4 h-4 text-amber-400" />
+              <span>
+                {useTouchOverlay ? `Pick Up · ${nearbyMeta.name}` : `[F] Pick Up ${nearbyMeta.name}`}
+              </span>
+            </button>
+          )}
         </div>
       )}
 
@@ -550,7 +623,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             onClick={onRequestPointerLock}
             className="pointer-events-auto h-7 px-3 rounded-lg bg-[#0e1318]/86 border border-white/12 text-[11px] text-slate-300 hover:text-white transition-colors cursor-pointer"
           >
-            Click to lock mouse · LMB Fire · RMB Aim · R Reload · 1/2 Switch · B Mode · V Camera · Tab Bag
+            Click to lock mouse · LMB Fire · RMB Aim · E Door · M Map · R Reload · 1/2 Switch · V Camera · Tab Bag
           </button>
         )}
       </div>

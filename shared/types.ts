@@ -6,6 +6,27 @@ export type GraphicsQuality = 'low' | 'medium' | 'high';
 
 export type ControlScheme = 'auto' | 'touch' | 'desktop';
 
+export type TimeOfDayMode = 'dawn' | 'day' | 'sunset' | 'night';
+
+export type WeatherMode = 'clear' | 'overcast' | 'fog' | 'rain';
+
+export type MapLocationKind =
+  | 'town'
+  | 'city'
+  | 'military'
+  | 'industrial'
+  | 'warehouse'
+  | 'farm'
+  | 'residential'
+  | 'coastal'
+  | 'research';
+
+export interface MapWaypoint {
+  x: number;
+  z: number;
+  label?: string;
+}
+
 export type BotDifficulty = 'easy' | 'normal' | 'hard';
 
 export type BotTeamMode = 'ffa' | 'squads';
@@ -167,6 +188,10 @@ export type ClientToServerMessage =
       input: PlayerInputPacket;
     }
   | {
+      type: 'client:toggle_door';
+      doorId: string;
+    }
+  | {
       type: 'client:pickup';
       itemId: string;
     }
@@ -217,6 +242,7 @@ export type ServerToClientMessage =
       worldItems: WorldItem[];
       targets: RangeTargetState[];
       botConfig: BotConfig;
+      openDoorIds?: string[];
     }
   | {
       type: 'server:snapshot';
@@ -225,6 +251,7 @@ export type ServerToClientMessage =
       worldItems: WorldItem[];
       targets: RangeTargetState[];
       botConfig: BotConfig;
+      openDoorIds?: string[];
     }
   | {
       type: 'server:player_joined';

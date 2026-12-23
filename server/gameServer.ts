@@ -49,6 +49,7 @@ import {
   SPAWN_POINTS,
   TEST_HAZARD_PAD,
   WORLD_CONFIG,
+  WORLD_DOORS,
   getGroundHeightAt,
 } from '../shared/worldConfig.ts';
 import {
@@ -94,6 +95,7 @@ export class GameServer {
   private bots = new Map<string, InternalBot>();
   private botConfig: BotConfig = { ...DEFAULT_BOT_CONFIG };
   private worldItems: WorldItem[] = [];
+  private openDoorIds = new Set<string>();
   private targets = new Map<string, InternalTarget>();
   private tickInterval: NodeJS.Timeout | null = null;
   private spawnCounter = 0;
@@ -223,6 +225,9 @@ export class GameServer {
           if (player.inputQueue.length < 16) {
             player.inputQueue.push(this.sanitizeInput(msg.input));
           }
+          break;
+        case 'client:toggle_door':
+          this.handleToggleDoor(player, msg.doorId);
           break;
         case 'client:pickup':
           this.handlePickup(player, msg.itemId);
@@ -387,6 +392,7 @@ export class GameServer {
       worldItems: this.worldItems,
       targets: this.getTargetStates(),
       botConfig: this.botConfig,
+      openDoorIds: Array.from(this.openDoorIds),
     });
 
     this.broadcastExcept(playerId, {
@@ -1174,6 +1180,12 @@ export class GameServer {
           player.state.perspective = input.perspective;
           player.state.lastProcessedSeq = input.seq;
           player.lastInput = input;
+
+          // Advance Rapier kinematic body position before processing the next queued input
+          // so multiple 60Hz+ packets drained in one 30Hz server tick never overwrite each other.
+          if (player.inputQueue.length > 0) {
+            this.physics.stepWorld();
+          }
         }
       } else {
         const idleInput: PlayerInputPacket = {
@@ -1248,6 +1260,15 @@ export class GameServer {
         } else {
           bot.player.state.stamina = Math.min(100, bot.player.state.stamina + 12 * tickDt);
         }
+        // Automatically open nearby closed doors so bots enter accessible buildings smoothly
+        for (const door of WORLD_DOORS) {
+          if (this.openDoorIds.has(door.id)) continue;
+          const distDoor = Math.hypot(result.position.x - door.centerX, result.position.z - door.centerZ);
+          if (distDoor < 3.0 && Math.abs(result.position.y - door.hingeY) < 2.2) {
+            this.openDoorIds.add(door.id);
+            this.physics.setDoorOpen(door.id, true);
+          }
+        }
       }
       bot.player.state.yaw = botInput.yaw;
       bot.player.state.pitch = botInput.pitch;
@@ -1264,7 +1285,26 @@ export class GameServer {
       worldItems: this.worldItems,
       targets: this.getTargetStates(),
       botConfig: this.botConfig,
+      openDoorIds: Array.from(this.openDoorIds),
     });
+  }
+
+  private handleToggleDoor(player: ConnectedPlayer, doorId: string): void {
+    if (player.state.health <= 0) return;
+    const door = WORLD_DOORS.find((d) => d.id === doorId);
+    if (!door) return;
+    const dist = Math.hypot(
+      player.state.position.x - door.centerX,
+      player.state.position.z - door.centerZ
+    );
+    if (dist > 4.2 || Math.abs(player.state.position.y - door.hingeY) > 2.6) return;
+    if (this.openDoorIds.has(door.id)) {
+      this.openDoorIds.delete(door.id);
+      this.physics.setDoorOpen(door.id, false);
+    } else {
+      this.openDoorIds.add(door.id);
+      this.physics.setDoorOpen(door.id, true);
+    }
   }
 
   private send(socket: WebSocket | null, msg: ServerToClientMessage): void {

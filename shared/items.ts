@@ -1,6 +1,6 @@
 import type { InventoryItemKind, WeaponId, WorldItem } from './types.ts';
 import { AMMO_CATALOG, INITIAL_WEAPON_SPAWNS, WEAPON_CATALOG } from './weapons.ts';
-import { getGroundHeightAt } from './worldConfig.ts';
+import { WORLD_BUILDING_LOOT_ANCHORS, getGroundHeightAt } from './worldConfig.ts';
 
 export interface ItemMetadata {
   kind: InventoryItemKind;
@@ -129,9 +129,75 @@ export const ITEM_CATALOG: Record<InventoryItemKind, ItemMetadata> = {
   ...WEAPON_META_ENTRIES,
 };
 
+function pickTierLoot(tier: string, index: number): InventoryItemKind {
+  if (tier === 'military' || tier === 'research') {
+    const pool: InventoryItemKind[] = [
+      'kestrel_55',
+      'ammo_556',
+      'longbow_7',
+      'ammo_762',
+      'armor_plate',
+      'first_aid',
+      'energy_drink',
+      'breaker_12',
+    ];
+    return pool[index % pool.length];
+  }
+  if (tier === 'industrial') {
+    const pool: InventoryItemKind[] = [
+      'breaker_12',
+      'ammo_12g',
+      'viper_9',
+      'ammo_9mm',
+      'field_ration',
+      'armor_plate',
+      'kestrel_55',
+      'bandage',
+    ];
+    return pool[index % pool.length];
+  }
+  if (tier === 'farm') {
+    const pool: InventoryItemKind[] = [
+      'breaker_12',
+      'ammo_12g',
+      'field_ration',
+      'bandage',
+      'first_aid',
+      'energy_drink',
+      'longbow_7',
+      'ammo_762',
+    ];
+    return pool[index % pool.length];
+  }
+  if (tier === 'coastal') {
+    const pool: InventoryItemKind[] = [
+      'viper_9',
+      'ammo_9mm',
+      'first_aid',
+      'bandage',
+      'energy_drink',
+      'utility_flare',
+      'breaker_12',
+      'ammo_12g',
+    ];
+    return pool[index % pool.length];
+  }
+  const civilPool: InventoryItemKind[] = [
+    'viper_9',
+    'ammo_9mm',
+    'kestrel_55',
+    'ammo_556',
+    'first_aid',
+    'bandage',
+    'energy_drink',
+    'field_ration',
+  ];
+  return civilPool[index % civilPool.length];
+}
+
 export function createInitialWorldItems(): WorldItem[] {
   const spawns: Array<{ id: string; kind: InventoryItemKind; x: number; z: number; yOffset?: number }> = [
-    // Survival & utility supplies
+    // Preserved Phase 1-4 central Crossroad supplies
     { id: 'item_1', kind: 'first_aid', x: -3.2, z: 2.0 },
     { id: 'item_2', kind: 'bandage', x: 3.6, z: 2.4 },
     { id: 'item_3', kind: 'energy_drink', x: 2.8, z: -3.8 },
@@ -159,7 +225,7 @@ export function createInitialWorldItems(): WorldItem[] {
     })),
   ];
 
-  return spawns.map((s) => ({
+  const baseItems: WorldItem[] = spawns.map((s) => ({
     id: s.id,
     kind: s.kind,
     position: {
@@ -168,4 +234,35 @@ export function createInitialWorldItems(): WorldItem[] {
       z: s.z,
     },
   }));
+
+  // Logical interior loot spawns generated directly from accessible buildings (incl. 2nd floors)
+  const buildingItems: WorldItem[] = WORLD_BUILDING_LOOT_ANCHORS.map((anchor, idx) => ({
+    id: anchor.id,
+    kind: pickTierLoot(anchor.tier, idx),
+    position: { x: anchor.x, y: anchor.y, z: anchor.z },
+  }));
+
+  // Selected outdoor landmarks (bridge approaches, pier end, lighthouse base, mountain trail)
+  const outdoorSpawns: Array<{ id: string; kind: InventoryItemKind; x: number; z: number; yAbs?: number }> = [
+    { id: 'out_bridge_c', kind: 'first_aid', x: 56, z: 18, yAbs: 1.48 },
+    { id: 'out_pier_end', kind: 'longbow_7', x: -16, z: 245, yAbs: Math.max(0.55, getGroundHeightAt(-16, 222) + 0.3) },
+    { id: 'out_pier_ammo', kind: 'ammo_762', x: -16, z: 242, yAbs: Math.max(0.55, getGroundHeightAt(-16, 222) + 0.3) },
+    { id: 'out_lighthouse', kind: 'utility_flare', x: -33, z: 214 },
+    { id: 'out_city_plaza', kind: 'kestrel_55', x: -92, z: -52 },
+    { id: 'out_mil_yard', kind: 'ammo_556', x: 118, z: -92 },
+    { id: 'out_farm_yard', kind: 'field_ration', x: 24, z: 118 },
+    { id: 'out_helios_pad', kind: 'armor_plate', x: 14, z: -170 },
+  ];
+
+  const outdoorItems: WorldItem[] = outdoorSpawns.map((s) => ({
+    id: s.id,
+    kind: s.kind,
+    position: {
+      x: s.x,
+      y: s.yAbs ?? getGroundHeightAt(s.x, s.z),
+      z: s.z,
+    },
+  }));
+
+  return [...baseItems, ...buildingItems, ...outdoorItems];
 }

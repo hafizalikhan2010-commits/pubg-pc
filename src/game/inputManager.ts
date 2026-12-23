@@ -47,6 +47,8 @@ export class InputManager {
   public onSwitchWeaponSlot?: (slot: 0 | 1) => void;
   public onCycleWeapon?: () => void;
   public onToggleFireMode?: () => void;
+  public onToggleDoor?: () => void;
+  public onToggleMap?: () => void;
 
   public attach(element: HTMLElement): () => void {
     this.targetEl = element;
@@ -76,6 +78,10 @@ export class InputManager {
         this.onCycleWeapon?.();
       } else if (e.code === 'KeyB' && !e.repeat) {
         this.onToggleFireMode?.();
+      } else if (e.code === 'KeyE' && !e.repeat) {
+        this.onToggleDoor?.();
+      } else if (e.code === 'KeyM' && !e.repeat) {
+        this.onToggleMap?.();
       } else if ((e.code === 'Tab' || e.code === 'KeyI') && !e.repeat) {
         e.preventDefault();
         this.onToggleInventory?.();

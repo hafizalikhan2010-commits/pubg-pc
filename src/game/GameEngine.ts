@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { DEFAULT_BOT_CONFIG } from '../../shared/bots.ts';
 import { GRAPHICS_PRESETS } from '../../shared/graphicsPresets.ts';
 import { ITEM_PICKUP_RADIUS } from '../../shared/items.ts';
+import { getNearestLocation } from '../../shared/mapLocations.ts';
 import type {
   BotConfig,
   EliminationEvent,
@@ -16,11 +17,13 @@ import type {
   PlayerInputPacket,
   RangeTargetState,
   ShotVisualEvent,
+  TimeOfDayMode,
   WeaponId,
+  WeatherMode,
   WorldItem,
 } from '../../shared/types.ts';
 import { WEAPON_CATALOG } from '../../shared/weapons.ts';
-import { PLAYER_PHYSICS } from '../../shared/worldConfig.ts';
+import { PLAYER_PHYSICS, WORLD_DOORS } from '../../shared/worldConfig.ts';
 import { ProceduralAudio } from './audio.ts';
 import { createCharacterRig, type CharacterRig } from './characterMesh.ts';
 import { ClientPhysicsWorld } from './clientPhysics.ts';
@@ -72,6 +75,21 @@ export interface HudTelemetry {
   crosshairSpread: number;
   hitFeedback: HudHitFeedback | null;
   nearbyItem: WorldItem | null;
+  nearbyDoor: { id: string; isOpen: boolean } | null;
+  locationName: string;
+  timeOfDay: TimeOfDayMode;
+  weather: WeatherMode;
+  autoCycle: boolean;
+  mapEntities: Array<{
+    id: string;
+    x: number;
+    z: number;
+    yaw: number;
+    isBot: boolean;
+    teamId?: string;
+    isAlly: boolean;
+    alive: boolean;
+  }>;
   damageFlash: boolean;
   coords: { x: number; y: number; z: number };
 }
@@ -194,6 +212,11 @@ export class GameEngine {
   private remotePlayers = new Map<string, RemotePlayerVisual>();
   private worldItems: WorldItem[] = [];
   private nearbyItem: WorldItem | null = null;
+  private openDoorIds = new Set<string>();
+  private nearbyDoor: { id: string; isOpen: boolean } | null = null;
+  private timeOfDay: TimeOfDayMode = 'day';
+  private weather: WeatherMode = 'clear';
+  private autoCycle = false;
 
   // FPP viewmodel attached to camera
   private viewmodelRoot = new THREE.Group();
@@ -235,6 +258,12 @@ export class GameEngine {
   private lastTime = performance.now();
   private orbitTime = 0;
   private inputSeq = 0;
+  private readonly FIXED_DT = 1 / 60;
+  private physicsAccum = 0;
+  private pendingJumpLatch = false;
+  private lastItemsSignature = '';
+  private lastCamFollowY = 0;
+  private smoothedTppDist = 3.55;
   private tppBlend = 1;
   private currentFov = 70;
   private smoothedCamPos = new THREE.Vector3(0, 8, 18);
@@ -328,18 +357,21 @@ export class GameEngine {
     this.input.onSwitchWeaponSlot = (slot) => this.switchWeaponSlot(slot);
     this.input.onCycleWeapon = () => this.cycleWeapon();
     this.input.onToggleFireMode = () => this.toggleFireMode();
+    this.input.onToggleDoor = () => this.toggleNearestDoor();
 
     this.network = new NetworkClient({
       onStatusChange: (status) => {
         this.connectionStatus = status;
         this.emitTelemetry();
       },
-      onWelcome: (playerId, players, worldItems, targets, botConfig) => {
+      onWelcome: (playerId, players, worldItems, targets, botConfig, openDoorIds) => {
         this.botConfig = botConfig;
+        this.syncOpenDoors(openDoorIds ?? []);
         this.handleWelcome(playerId, players, worldItems, targets);
       },
-      onSnapshot: (players, worldItems, targets, _serverTime, botConfig) => {
+      onSnapshot: (players, worldItems, targets, _serverTime, botConfig, openDoorIds) => {
         this.botConfig = botConfig;
+        this.syncOpenDoors(openDoorIds ?? []);
         this.handleSnapshot(players, worldItems, targets);
       },
       onPlayerJoined: (player) => {
@@ -413,6 +445,9 @@ export class GameEngine {
     this.input.exitPointerLock();
     this.localPlayerId = null;
     this.nearbyItem = null;
+    this.nearbyDoor = null;
+    this.openDoorIds.clear();
+    this.physics.syncOpenDoors([]);
     this.worldItems = [];
     this.worldItemsRenderer.sync([]);
     this.syncViewmodelWeapon(null);
@@ -524,6 +559,45 @@ export class GameEngine {
     return this.graphicsQuality;
   }
 
+  public toggleNearestDoor(): void {
+    if (this.paused || this.health <= 0 || !this.nearbyDoor) return;
+    const doorId = this.nearbyDoor.id;
+    const wasOpen = this.openDoorIds.has(doorId);
+    if (wasOpen) {
+      this.openDoorIds.delete(doorId);
+    } else {
+      this.openDoorIds.add(doorId);
+    }
+    this.physics.syncOpenDoors(Array.from(this.openDoorIds));
+    this.audio.playUiClick();
+    this.network.sendToggleDoor(doorId);
+    this.nearbyDoor = { id: doorId, isOpen: !wasOpen };
+    this.emitTelemetry();
+  }
+
+  public setTimeOfDay(mode: TimeOfDayMode): void {
+    this.timeOfDay = mode;
+    this.world.setTimeOfDay(mode);
+    this.emitTelemetry();
+  }
+
+  public setWeather(mode: WeatherMode): void {
+    this.weather = mode;
+    this.world.setWeather(mode);
+    this.emitTelemetry();
+  }
+
+  public setAutoCycle(enabled: boolean): void {
+    this.autoCycle = enabled;
+    this.world.setAutoCycle(enabled);
+    this.emitTelemetry();
+  }
+
+  private syncOpenDoors(doorIds: string[]): void {
+    this.openDoorIds = new Set(doorIds);
+    this.physics.syncOpenDoors(doorIds);
+  }
+
   private getActiveWeapon(): EquippedWeaponState | null {
     return this.weapons[this.activeWeaponSlot] ?? null;
   }
@@ -614,7 +688,14 @@ export class GameEngine {
     targets: RangeTargetState[]
   ): void {
     this.worldItems = worldItems;
-    this.worldItemsRenderer.sync(worldItems);
+    const sig =
+      worldItems.length > 0
+        ? `${worldItems.length}:${worldItems[0].id}:${worldItems[worldItems.length - 1].id}`
+        : '0';
+    if (sig !== this.lastItemsSignature) {
+      this.lastItemsSignature = sig;
+      this.worldItemsRenderer.sync(worldItems);
+    }
     this.rangeTargetsRenderer.sync(targets);
 
     const seenIds = new Set<string>();
@@ -775,6 +856,7 @@ export class GameEngine {
         this.updateGameplay(dt);
       }
 
+      this.world.update(dt, this.camera.position, this.openDoorIds);
       this.renderer.render(this.scene, this.camera);
 
       if (this.isSoftwareGl) {
@@ -848,6 +930,29 @@ export class GameEngine {
     this.nearbyItem = closest;
   }
 
+  private updateNearbyDoor(): void {
+    if (!this.localPlayerId || this.health <= 0) {
+      this.nearbyDoor = null;
+      return;
+    }
+    const pos = this.physics.predictedPosition;
+    let bestId: string | null = null;
+    let bestDist = 3.6;
+
+    for (const d of WORLD_DOORS) {
+      const horiz = Math.hypot(pos.x - d.centerX, pos.z - d.centerZ);
+      const vert = Math.abs(pos.y - d.hingeY);
+      if (horiz <= bestDist && vert <= 2.4) {
+        bestDist = horiz;
+        bestId = d.id;
+      }
+    }
+
+    this.nearbyDoor = bestId
+      ? { id: bestId, isOpen: this.openDoorIds.has(bestId) }
+      : null;
+  }
+
   private tryFireWeapon(active: EquippedWeaponState, yaw: number, pitch: number, ads: boolean): void {
     const spec = WEAPON_CATALOG[active.weaponId];
     if (active.ammoInMag <= 0) {
@@ -887,52 +992,71 @@ export class GameEngine {
   private updateGameplay(dt: number): void {
     const snap = this.input.sample();
     const dead = this.health <= 0;
+    if (snap.jump && !this.paused && !dead) {
+      this.pendingJumpLatch = true;
+    }
 
     // Decay recoil & bloom smoothly
     this.vmRecoil = THREE.MathUtils.damp(this.vmRecoil, 0, 14, dt);
     this.localRecoilBloom = THREE.MathUtils.damp(this.localRecoilBloom, 0, 6.5, dt);
     this.localShotCooldown = Math.max(0, this.localShotCooldown - dt);
 
-    const activeInput: PlayerInputPacket =
-      this.paused || dead
-        ? {
-            seq: ++this.inputSeq,
-            dt,
-            moveX: 0,
-            moveZ: 0,
-            yaw: snap.yaw,
-            pitch: snap.pitch,
-            sprint: false,
-            walk: false,
-            jump: false,
-            crouch: snap.crouch,
-            ads: false,
-            perspective: snap.perspective,
-          }
-        : {
-            seq: ++this.inputSeq,
-            dt,
-            moveX: snap.moveX,
-            moveZ: snap.moveZ,
-            yaw: snap.yaw,
-            pitch: snap.pitch,
-            sprint: snap.sprint && this.stamina > 2,
-            walk: snap.walk,
-            jump: snap.jump,
-            crouch: snap.crouch,
-            ads: snap.ads,
-            perspective: snap.perspective,
-          };
-
-    this.walkingFlag = activeInput.walk;
-    this.aimingFlag = activeInput.ads;
+    const sprintAllowed = !this.paused && !dead && snap.sprint && this.stamina > 2;
+    this.walkingFlag = !this.paused && !dead && snap.walk;
+    this.aimingFlag = !this.paused && !dead && snap.ads;
 
     if (this.localPlayerId) {
-      if (activeInput.jump && this.physics.grounded && !this.physics.crouching) {
-        this.audio.playJump();
+      // Fixed 60Hz physics accumulator decouples movement from variable frame rate (30/60/90/120/144Hz)
+      this.physicsAccum = Math.min(0.1, this.physicsAccum + dt);
+      let physicsStepped = false;
+
+      while (this.physicsAccum >= this.FIXED_DT) {
+        const useJump = this.pendingJumpLatch;
+        this.pendingJumpLatch = false;
+
+        const stepInput: PlayerInputPacket =
+          this.paused || dead
+            ? {
+                seq: ++this.inputSeq,
+                dt: this.FIXED_DT,
+                moveX: 0,
+                moveZ: 0,
+                yaw: snap.yaw,
+                pitch: snap.pitch,
+                sprint: false,
+                walk: false,
+                jump: false,
+                crouch: snap.crouch,
+                ads: false,
+                perspective: snap.perspective,
+              }
+            : {
+                seq: ++this.inputSeq,
+                dt: this.FIXED_DT,
+                moveX: snap.moveX,
+                moveZ: snap.moveZ,
+                yaw: snap.yaw,
+                pitch: snap.pitch,
+                sprint: sprintAllowed,
+                walk: snap.walk,
+                jump: useJump,
+                crouch: snap.crouch,
+                ads: snap.ads,
+                perspective: snap.perspective,
+              };
+
+        if (stepInput.jump && this.physics.grounded && !this.physics.crouching) {
+          this.audio.playJump();
+        }
+        this.physics.stepLocalPrediction(stepInput);
+        this.network.sendInput(stepInput);
+        this.physicsAccum -= this.FIXED_DT;
+        physicsStepped = true;
       }
-      this.physics.stepLocalPrediction(activeInput);
-      this.network.sendInput(activeInput);
+
+      // Single interpolated render position shared identically by character mesh & camera
+      const alpha = this.physicsAccum / this.FIXED_DT;
+      const renderPos = this.physics.computeRenderPosition(alpha, dt);
 
       // Weapon Firing Logic (Auto / Semi / Burst)
       const activeWeapon = this.getActiveWeapon();
@@ -963,10 +1087,12 @@ export class GameEngine {
         }
       }
 
-      if (!this.wasGrounded && this.physics.grounded) {
+      if (physicsStepped && !this.wasGrounded && this.physics.grounded) {
         this.audio.playLand();
       }
-      this.wasGrounded = this.physics.grounded;
+      if (physicsStepped) {
+        this.wasGrounded = this.physics.grounded;
+      }
 
       const hSpeed = Math.hypot(this.physics.predictedVelocity.x, this.physics.predictedVelocity.z);
       if (this.physics.grounded && hSpeed > 1.2) {
@@ -984,8 +1110,8 @@ export class GameEngine {
         const spec = WEAPON_CATALOG[activeWeapon.weaponId];
         const moveRatio = Math.min(1, hSpeed / 5.4);
         const deg =
-          (activeInput.ads ? spec.adsSpreadDeg : spec.baseSpreadDeg) +
-          moveRatio * (activeInput.ads ? spec.moveSpreadBonusDeg * 0.35 : spec.moveSpreadBonusDeg) +
+          (this.aimingFlag ? spec.adsSpreadDeg : spec.baseSpreadDeg) +
+          moveRatio * (this.aimingFlag ? spec.moveSpreadBonusDeg * 0.35 : spec.moveSpreadBonusDeg) +
           this.localRecoilBloom * 2.4;
         this.crosshairSpread = Math.round(Math.max(4, Math.min(34, deg * 4.5 + 4)));
       } else {
@@ -993,19 +1119,18 @@ export class GameEngine {
       }
 
       if (this.localRig) {
-        const pos = this.physics.predictedPosition;
-        this.localRig.root.position.set(pos.x, pos.y, pos.z);
-        this.localRig.root.rotation.y = activeInput.yaw;
+        this.localRig.root.position.set(renderPos.x, renderPos.y, renderPos.z);
+        this.localRig.root.rotation.y = snap.yaw;
         this.localRig.setFppLocalHidden(this.tppBlend < 0.15);
         this.localRig.updateAnimation(
           dt,
           hSpeed,
           this.physics.grounded,
           this.physics.crouching,
-          activeInput.pitch,
+          snap.pitch,
           {
             hasWeapon: Boolean(activeWeapon),
-            aiming: activeInput.ads,
+            aiming: this.aimingFlag,
             reloading: this.isReloading,
             reloadProgress: this.reloadProgress,
             equipProgress: this.equipProgress,
@@ -1015,11 +1140,12 @@ export class GameEngine {
       }
 
       this.updateNearbyItem();
-      this.worldItemsRenderer.update(dt, this.nearbyItem?.id ?? null);
+      this.updateNearbyDoor();
+      this.worldItemsRenderer.update(dt, this.nearbyItem?.id ?? null, renderPos);
       this.rangeTargetsRenderer.update(dt);
       this.combatEffects.update(dt);
-      this.updatePlayerCamera(dt, activeInput);
-      this.updateFppViewmodel(dt, hSpeed, activeInput.ads);
+      this.updatePlayerCamera(dt, renderPos, snap.yaw, snap.pitch, this.aimingFlag, snap.perspective);
+      this.updateFppViewmodel(dt, hSpeed, this.aimingFlag);
     } else {
       this.updateLobbyCamera(dt);
     }
@@ -1055,7 +1181,7 @@ export class GameEngine {
     }
 
     this.hudThrottleAccum += dt;
-    if (this.hudThrottleAccum >= 0.065) {
+    if (this.hudThrottleAccum >= 0.1) {
       this.hudThrottleAccum = 0;
       this.emitTelemetry();
     }
@@ -1097,17 +1223,23 @@ export class GameEngine {
     );
   }
 
-  private updatePlayerCamera(dt: number, input: PlayerInputPacket): void {
-    const pos = this.physics.predictedPosition;
-    const isTpp = input.perspective === 'tpp';
+  private updatePlayerCamera(
+    dt: number,
+    pos: { x: number; y: number; z: number },
+    yaw: number,
+    pitch: number,
+    ads: boolean,
+    perspective: PerspectiveMode
+  ): void {
+    const isTpp = perspective === 'tpp';
     this.tppBlend = THREE.MathUtils.damp(this.tppBlend, isTpp ? 1 : 0, 16, dt);
 
     const active = this.getActiveWeapon();
     const spec = active ? WEAPON_CATALOG[active.weaponId] : null;
-    const isScoped = Boolean(input.ads && spec?.hasScope);
+    const isScoped = Boolean(ads && spec?.hasScope);
 
     // Smooth ADS FOV zoom (including tight telescopic Sniper scope zoom)
-    const targetFov = input.ads && spec
+    const targetFov = ads && spec
       ? isTpp
         ? spec.adsFovTpp
         : spec.adsFovFpp
@@ -1129,10 +1261,10 @@ export class GameEngine {
       ? PLAYER_PHYSICS.eyeOffsetCrouch
       : PLAYER_PHYSICS.eyeOffsetStand;
 
-    const sinY = Math.sin(input.yaw);
-    const cosY = Math.cos(input.yaw);
-    const cosP = Math.cos(input.pitch);
-    const sinP = Math.sin(input.pitch);
+    const sinY = Math.sin(yaw);
+    const cosY = Math.cos(yaw);
+    const cosP = Math.cos(pitch);
+    const sinP = Math.sin(pitch);
 
     const fwdX = -sinY * cosP;
     const fwdY = sinP;
@@ -1141,12 +1273,23 @@ export class GameEngine {
     const rightX = cosY;
     const rightZ = -sinY;
 
-    _rayOrigin.set(pos.x, pos.y + eyeH, pos.z);
+    // Initialize camera follow height on spawn/teleport; smooth only Y gently to absorb stair/slope bumps
+    const targetEyeY = pos.y + eyeH;
+    if (!this.camInitialized || Math.abs(targetEyeY - this.lastCamFollowY) > 2.5) {
+      this.lastCamFollowY = targetEyeY;
+      this.camInitialized = true;
+    } else if (isScoped || this.tppBlend < 0.08) {
+      this.lastCamFollowY = targetEyeY;
+    } else {
+      this.lastCamFollowY = THREE.MathUtils.damp(this.lastCamFollowY, targetEyeY, 22, dt);
+    }
 
-    // When sniper scoped, pull camera cleanly to eye-level forward even from TPP
+    // Single consistent anchor drives shoulder, camera position, AND lookAt target (zero pitch wobble or horizontal lag)
+    _rayOrigin.set(pos.x, this.lastCamFollowY, pos.z);
+
     const effectiveTpp = isScoped ? 0 : this.tppBlend;
-    const tppDist = (input.ads ? 2.1 : 3.55) * effectiveTpp;
-    const shoulderOffset = (input.ads ? 0.62 : 0.56) * effectiveTpp;
+    const targetTppDist = (ads ? 2.1 : 3.55) * effectiveTpp;
+    const shoulderOffset = (ads ? 0.62 : 0.56) * effectiveTpp;
 
     _camShoulder.set(
       _rayOrigin.x + rightX * shoulderOffset,
@@ -1154,39 +1297,32 @@ export class GameEngine {
       _rayOrigin.z + rightZ * shoulderOffset
     );
 
-    _camDesired.set(
-      _camShoulder.x - fwdX * tppDist,
-      _camShoulder.y - fwdY * tppDist,
-      _camShoulder.z - fwdZ * tppDist
-    );
-
-    if (effectiveTpp > 0.05) {
-      _camDir.subVectors(_camDesired, _camShoulder);
-      const maxLen = _camDir.length();
-      if (maxLen > 0.05) {
-        _camDir.divideScalar(maxLen);
-        _raycaster.set(_camShoulder, _camDir);
-        _raycaster.near = 0.1;
-        _raycaster.far = maxLen;
-        const hits = _raycaster.intersectObjects(this.world.cameraCollisionMeshes, false);
-        if (hits.length > 0) {
-          const safeDist = Math.max(0.35, hits[0].distance - 0.22);
-          _camDesired.copy(_camShoulder).addScaledVector(_camDir, safeDist);
-        }
+    let safeDist = targetTppDist;
+    if (effectiveTpp > 0.05 && targetTppDist > 0.05) {
+      _camDir.set(-fwdX, -fwdY, -fwdZ);
+      _raycaster.set(_camShoulder, _camDir);
+      _raycaster.near = 0.1;
+      _raycaster.far = targetTppDist;
+      const hits = _raycaster.intersectObjects(this.world.cameraCollisionMeshes, false);
+      if (hits.length > 0) {
+        safeDist = Math.max(0.35, hits[0].distance - 0.22);
       }
     }
 
-    if (!this.camInitialized) {
-      this.smoothedCamPos.copy(_camDesired);
-      this.camInitialized = true;
-    } else if (effectiveTpp < 0.08) {
-      this.smoothedCamPos.copy(_camDesired);
+    // Pull in immediately against walls to avoid clipping, ease back out smoothly
+    if (safeDist < this.smoothedTppDist) {
+      this.smoothedTppDist = safeDist;
     } else {
-      this.smoothedCamPos.x = THREE.MathUtils.damp(this.smoothedCamPos.x, _camDesired.x, 26, dt);
-      this.smoothedCamPos.y = THREE.MathUtils.damp(this.smoothedCamPos.y, _camDesired.y, 26, dt);
-      this.smoothedCamPos.z = THREE.MathUtils.damp(this.smoothedCamPos.z, _camDesired.z, 26, dt);
+      this.smoothedTppDist = THREE.MathUtils.damp(this.smoothedTppDist, safeDist, 14, dt);
     }
 
+    _camDesired.set(
+      _camShoulder.x - fwdX * this.smoothedTppDist,
+      _camShoulder.y - fwdY * this.smoothedTppDist,
+      _camShoulder.z - fwdZ * this.smoothedTppDist
+    );
+
+    this.smoothedCamPos.copy(_camDesired);
     this.camera.position.copy(this.smoothedCamPos);
 
     _camLookTarget.set(
@@ -1209,12 +1345,29 @@ export class GameEngine {
     this.killFeed = this.killFeed.filter((e) => nowMs - e.serverTime < 6000);
     let botsAlive = 0;
     let botsTotal = 0;
+    const mapEntities: HudTelemetry['mapEntities'] = [];
     for (const r of this.remotePlayers.values()) {
       if (r.isBot) {
         botsTotal++;
         if (r.alive) botsAlive++;
       }
+      if (r.alive) {
+        const isAlly =
+          Boolean(this.localTeamId) && Boolean(r.teamId) && this.localTeamId === r.teamId;
+        mapEntities.push({
+          id: r.id,
+          x: r.currentPos.x,
+          z: r.currentPos.z,
+          yaw: r.currentYaw,
+          isBot: r.isBot,
+          teamId: r.teamId,
+          isAlly,
+          alive: r.alive,
+        });
+      }
     }
+
+    const nearest = getNearestLocation(pos.x, pos.z);
 
     this.onTelemetry({
       connectionStatus: this.connectionStatus,
@@ -1246,6 +1399,12 @@ export class GameEngine {
       crosshairSpread: this.crosshairSpread,
       hitFeedback: this.hitFeedback,
       nearbyItem: this.nearbyItem,
+      nearbyDoor: this.nearbyDoor,
+      locationName: nearest.location.name,
+      timeOfDay: this.timeOfDay,
+      weather: this.weather,
+      autoCycle: this.autoCycle,
+      mapEntities,
       damageFlash: this.damageFlashTimer > 0,
       coords: {
         x: Math.round(pos.x),

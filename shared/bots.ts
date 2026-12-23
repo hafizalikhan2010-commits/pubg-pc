@@ -1,5 +1,11 @@
 import type { BotConfig, BotDifficulty, BotTeamMode, WeaponId } from './types.ts';
-import { TEST_ARENA_OBSTACLES, WORLD_CONFIG, getGroundHeightAt } from './worldConfig.ts';
+import { MAP_LOCATIONS, RIVER_BRIDGES, sampleRiverDistance } from './mapLocations.ts';
+import {
+  TEST_ARENA_OBSTACLES,
+  WORLD_CONFIG,
+  WORLD_INTERIOR_WAYPOINTS,
+  getGroundHeightAt,
+} from './worldConfig.ts';
 
 export interface BotDifficultyProfile {
   id: BotDifficulty;
@@ -212,6 +218,7 @@ export const BOT_SPAWN_SLOTS: Array<{ x: number; z: number; yaw: number }> = [
  * Open-ground patrol & rotation waypoints for AI exploration across Suncrest Outpost.
  */
 export const BOT_PATROL_WAYPOINTS: Array<{ x: number; z: number }> = [
+  // Central Crossroad (Phase 1-4 staging & shelter)
   { x: -2.5, z: -1.5 },
   { x: 5.5, z: 1.5 },
   { x: 0, z: -9.5 },
@@ -219,33 +226,52 @@ export const BOT_PATROL_WAYPOINTS: Array<{ x: number; z: number }> = [
   { x: 10.5, z: -2.5 },
   { x: 12.5, z: 11.5 },
   { x: -13.5, z: -18.5 },
-  { x: -22, z: -7.5 },   // South approach outside shelter doorway
-  { x: -22, z: -13.5 },  // Inside shelter clearing
+  { x: -22, z: -7.5 },
+  { x: -22, z: -13.5 },
   { x: -18, z: 12 },
   { x: 22, z: -14.5 },
   { x: 22, z: 18.5 },
-  { x: 28, z: -2 },
   { x: 0, z: 22 },
   { x: -14, z: 24 },
   { x: 16, z: -24 },
   { x: -8, z: -28 },
-  { x: 27, z: -24 },
+  // Open-world regional plazas across all 9 named locations
+  ...MAP_LOCATIONS.filter((l) => l.id !== 'crossroad').map((l) => ({ x: l.x, z: l.z })),
+  // Accessible building interior & doorway approach waypoints
+  ...WORLD_INTERIOR_WAYPOINTS.map((w) => ({ x: w.x, z: w.z })),
 ];
 
 /**
  * Returns true if the horizontal point (x, z) is outside every solid static obstacle
- * footprint (walls, containers, bunker, crates, boulders, ramp/tower edges) by at least `clearance` meters.
- * Allows entering the open interior of the Tactical Shelter (ignores floor/roof boxes).
+ * footprint (walls, containers, bunker, crates, boulders, landmarks) by at least `clearance` meters.
+ * Allows entering accessible building interiors, crossing bridges, and climbing stairs/ramps.
  */
 export function isPointClearOfObstacles(x: number, z: number, clearance = 0.85): boolean {
   const maxR = WORLD_CONFIG.playableRadius - 6;
   if (Math.hypot(x, z) > maxR) return false;
-  if (getGroundHeightAt(x, z) < WORLD_CONFIG.waterLevel + 0.35) return false;
+  const h = getGroundHeightAt(x, z);
+  const onRiverBridge =
+    sampleRiverDistance(x, z).dist < 18 &&
+    RIVER_BRIDGES.some((b) => {
+      const dx = x - b.x;
+      const dz = z - b.z;
+      const cos = Math.cos(-b.rotY);
+      const sin = Math.sin(-b.rotY);
+      const lx = dx * cos - dz * sin;
+      const lz = dx * sin + dz * cos;
+      return Math.abs(lx) <= b.width * 0.5 + 0.6 && Math.abs(lz) <= b.length * 0.5 + 1.0;
+    });
+  if (!onRiverBridge && h < WORLD_CONFIG.waterLevel + 0.15) return false;
 
   for (const obs of TEST_ARENA_OBSTACLES) {
-    if (obs.kind === 'building_floor' || obs.kind === 'building_roof') continue;
-    // Allow walking up the watchtower ramp/deck area for patrols, but still avoid spawning inside its vertical walls
-    if (obs.kind === 'ramp_concrete') continue;
+    if (
+      obs.kind === 'building_floor' ||
+      obs.kind === 'building_roof' ||
+      obs.kind === 'ramp_concrete' ||
+      obs.kind === 'bridge_deck'
+    ) {
+      continue;
+    }
 
     const dx = x - obs.x;
     const dz = z - obs.z;

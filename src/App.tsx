@@ -5,13 +5,17 @@ import type {
   ControlScheme,
   GraphicsQuality,
   InventoryItemKind,
+  MapWaypoint,
   PerspectiveMode,
   PlatformType,
+  TimeOfDayMode,
+  WeatherMode,
 } from '../shared/types.ts';
 import { GameHUD } from './components/GameHUD.tsx';
 import { InventoryDrawer } from './components/InventoryDrawer.tsx';
 import { LandscapeGuard } from './components/LandscapeGuard.tsx';
 import { SettingsPauseModal } from './components/SettingsPauseModal.tsx';
+import { FullScreenMapModal } from './components/TacticalMap.tsx';
 import { TitleScreen } from './components/TitleScreen.tsx';
 import { GameEngine, type HudTelemetry } from './game/GameEngine.ts';
 
@@ -53,6 +57,12 @@ const INITIAL_TELEMETRY: HudTelemetry = {
   crosshairSpread: 12,
   hitFeedback: null,
   nearbyItem: null,
+  nearbyDoor: null,
+  locationName: 'Suncrest Crossroad',
+  timeOfDay: 'day',
+  weather: 'clear',
+  autoCycle: false,
+  mapEntities: [],
   damageFlash: false,
   coords: { x: 0, y: 1, z: 5 },
 };
@@ -67,6 +77,8 @@ export default function App() {
   const [joining, setJoining] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [inventoryOpen, setInventoryOpen] = useState(false);
+  const [mapOpen, setMapOpen] = useState(false);
+  const [waypoint, setWaypoint] = useState<MapWaypoint | null>(null);
   const [contextLost, setContextLost] = useState(false);
 
   const [callsign, setCallsign] = useState('Survivor');
@@ -78,6 +90,9 @@ export default function App() {
   const [sensitivity, setSensitivity] = useState(1.0);
   const [volume, setVolume] = useState(0.8);
   const [botConfig, setBotConfig] = useState<BotConfig>({ ...DEFAULT_BOT_CONFIG });
+  const [timeOfDay, setTimeOfDay] = useState<TimeOfDayMode>('day');
+  const [weather, setWeather] = useState<WeatherMode>('clear');
+  const [autoCycle, setAutoCycle] = useState(false);
   const [muted, setMuted] = useState(false);
   const [telemetry, setTelemetry] = useState<HudTelemetry>(INITIAL_TELEMETRY);
 
@@ -101,15 +116,22 @@ export default function App() {
     engineRef.current = engine;
 
     engine.input.onPauseRequested = () => {
-      setInventoryOpen((invOpen) => {
-        if (invOpen) {
+      setMapOpen((isMapOpen) => {
+        if (isMapOpen) {
           engine.setPaused(false);
           return false;
         }
-        setSettingsOpen((prev) => {
-          const next = !prev;
-          engine.setPaused(next);
-          return next;
+        setInventoryOpen((invOpen) => {
+          if (invOpen) {
+            engine.setPaused(false);
+            return false;
+          }
+          setSettingsOpen((prev) => {
+            const next = !prev;
+            engine.setPaused(next);
+            return next;
+          });
+          return false;
         });
         return false;
       });
@@ -117,10 +139,27 @@ export default function App() {
 
     engine.input.onToggleInventory = () => {
       setSettingsOpen(false);
+      setMapOpen(false);
       setInventoryOpen((prev) => {
         const next = !prev;
         if (next) {
           engine.input.exitPointerLock();
+        }
+        engine.audio.playUiClick();
+        return next;
+      });
+    };
+
+    engine.input.onToggleMap = () => {
+      setSettingsOpen(false);
+      setInventoryOpen(false);
+      setMapOpen((prev) => {
+        const next = !prev;
+        if (next) {
+          engine.input.exitPointerLock();
+          engine.setPaused(true);
+        } else {
+          engine.setPaused(false);
         }
         engine.audio.playUiClick();
         return next;
@@ -179,6 +218,8 @@ export default function App() {
     setJoining(false);
     setSettingsOpen(false);
     setInventoryOpen(false);
+    setMapOpen(false);
+    setWaypoint(null);
     setScreen('playing');
   }, [botConfig, callsign, detectedPlatform, joining, perspective]);
 
@@ -187,6 +228,8 @@ export default function App() {
     engineRef.current?.leaveMatch();
     setSettingsOpen(false);
     setInventoryOpen(false);
+    setMapOpen(false);
+    setWaypoint(null);
     setScreen('title');
   }, []);
 
@@ -213,6 +256,45 @@ export default function App() {
       engineRef.current?.audio.playUiClick();
       return next;
     });
+  }, []);
+
+  const handleOpenMap = useCallback(() => {
+    setSettingsOpen(false);
+    setInventoryOpen(false);
+    engineRef.current?.input.exitPointerLock();
+    engineRef.current?.setPaused(true);
+    engineRef.current?.audio.playUiClick();
+    setMapOpen(true);
+  }, []);
+
+  const handleCloseMap = useCallback(() => {
+    engineRef.current?.audio.playUiClick();
+    engineRef.current?.setPaused(false);
+    setMapOpen(false);
+  }, []);
+
+  const handleTimeOfDayChange = useCallback((mode: TimeOfDayMode) => {
+    setTimeOfDay(mode);
+    setAutoCycle(false);
+    engineRef.current?.audio.playUiClick();
+    engineRef.current?.setAutoCycle(false);
+    engineRef.current?.setTimeOfDay(mode);
+  }, []);
+
+  const handleWeatherChange = useCallback((mode: WeatherMode) => {
+    setWeather(mode);
+    engineRef.current?.audio.playUiClick();
+    engineRef.current?.setWeather(mode);
+  }, []);
+
+  const handleAutoCycleChange = useCallback((enabled: boolean) => {
+    setAutoCycle(enabled);
+    engineRef.current?.audio.playUiClick();
+    engineRef.current?.setAutoCycle(enabled);
+  }, []);
+
+  const handleToggleDoor = useCallback(() => {
+    engineRef.current?.toggleNearestDoor();
   }, []);
 
   const handlePickupNearest = useCallback(() => {
@@ -297,9 +379,12 @@ export default function App() {
           useTouchOverlay={useTouchOverlay}
           muted={muted}
           inventoryOpen={inventoryOpen}
+          waypoint={waypoint}
           onToggleMute={handleToggleMute}
           onToggleInventory={handleToggleInventory}
+          onOpenMap={handleOpenMap}
           onPickupNearest={handlePickupNearest}
+          onToggleDoor={handleToggleDoor}
           onRespawn={handleRespawn}
           onOpenSettings={handleOpenSettings}
           onRequestPointerLock={handleRequestPointerLock}
@@ -308,6 +393,14 @@ export default function App() {
           onToggleFireMode={handleToggleFireMode}
         />
       )}
+
+      <FullScreenMapModal
+        open={screen === 'playing' && mapOpen}
+        telemetry={telemetry}
+        waypoint={waypoint}
+        onSetWaypoint={setWaypoint}
+        onClose={handleCloseMap}
+      />
 
       <InventoryDrawer
         open={screen === 'playing' && inventoryOpen}
@@ -337,6 +430,12 @@ export default function App() {
         onVolumeChange={handleVolumeChange}
         botConfig={botConfig}
         onBotConfigChange={handleBotConfigChange}
+        timeOfDay={timeOfDay}
+        onTimeOfDayChange={handleTimeOfDayChange}
+        weather={weather}
+        onWeatherChange={handleWeatherChange}
+        autoCycle={autoCycle}
+        onAutoCycleChange={handleAutoCycleChange}
         onResume={handleResume}
         onLeaveWorld={handleLeaveWorld}
       />

@@ -1,6 +1,7 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
   createCharacterActor,
+  createDoorColliders,
   populateStaticPhysicsWorld,
   stepCharacterActor,
   type CharacterPhysicsActor,
@@ -33,6 +34,7 @@ export class ServerPhysicsWorld {
   private playerHandleMap = new Map<number, string>();
   private targetEntries = new Map<string, TargetColliderEntry>();
   private targetHandleMap = new Map<number, { targetId: string; isHead: boolean }>();
+  private doorColliders = new Map<string, RAPIER.Collider>();
   private initialized = false;
 
   public async init(): Promise<void> {
@@ -41,9 +43,20 @@ export class ServerPhysicsWorld {
     this.world = new RAPIER.World({ x: 0, y: PLAYER_PHYSICS.gravity, z: 0 });
     this.world.timestep = WORLD_CONFIG.physicsDt;
     populateStaticPhysicsWorld(RAPIER, this.world);
+    this.doorColliders = createDoorColliders(RAPIER, this.world);
     this.createRangeTargetColliders();
     this.world.step();
     this.initialized = true;
+  }
+
+  public setDoorOpen(doorId: string, open: boolean): void {
+    const col = this.doorColliders.get(doorId);
+    if (!col) return;
+    const shouldEnable = !open;
+    if (col.isEnabled() !== shouldEnable) {
+      col.setEnabled(shouldEnable);
+      this.world.step();
+    }
   }
 
   private createRangeTargetColliders(): void {

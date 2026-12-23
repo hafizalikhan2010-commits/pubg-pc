@@ -75,8 +75,20 @@ export class WorldItemsRenderer {
     }
   }
 
-  public update(dt: number, nearbyItemId: string | null): void {
+  public update(
+    dt: number,
+    nearbyItemId: string | null,
+    camPos?: { x: number; z: number }
+  ): void {
+    const cullDistSq = 90 * 90;
     for (const entry of this.entries.values()) {
+      if (camPos) {
+        const dx = entry.group.position.x - camPos.x;
+        const dz = entry.group.position.z - camPos.z;
+        const visible = dx * dx + dz * dz <= cullDistSq;
+        entry.group.visible = visible;
+        if (!visible) continue;
+      }
       entry.phase += dt * 2.2;
       const itemMesh = entry.group.children[1];
       if (itemMesh) {

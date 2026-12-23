@@ -7,6 +7,8 @@ import type {
   ControlScheme,
   GraphicsQuality,
   PerspectiveMode,
+  TimeOfDayMode,
+  WeatherMode,
 } from '../../shared/types.ts';
 
 interface SettingsPauseModalProps {
@@ -23,6 +25,12 @@ interface SettingsPauseModalProps {
   onVolumeChange: (val: number) => void;
   botConfig: BotConfig;
   onBotConfigChange: (config: BotConfig) => void;
+  timeOfDay: TimeOfDayMode;
+  onTimeOfDayChange: (mode: TimeOfDayMode) => void;
+  weather: WeatherMode;
+  onWeatherChange: (mode: WeatherMode) => void;
+  autoCycle: boolean;
+  onAutoCycleChange: (enabled: boolean) => void;
   onResume: () => void;
   onLeaveWorld: () => void;
 }
@@ -41,6 +49,12 @@ export const SettingsPauseModal: React.FC<SettingsPauseModalProps> = ({
   onVolumeChange,
   botConfig,
   onBotConfigChange,
+  timeOfDay,
+  onTimeOfDayChange,
+  weather,
+  onWeatherChange,
+  autoCycle,
+  onAutoCycleChange,
   onResume,
   onLeaveWorld,
 }) => {
@@ -130,6 +144,58 @@ export const SettingsPauseModal: React.FC<SettingsPauseModalProps> = ({
                 </button>
               ))}
             </div>
+          </div>
+        </div>
+
+        {/* Environment: Time of Day & Weather */}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-300">Time of Day</span>
+            <button
+              type="button"
+              onClick={() => onAutoCycleChange(!autoCycle)}
+              className={`px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer transition-colors ${
+                autoCycle
+                  ? 'bg-amber-500 text-slate-950 border-amber-300'
+                  : 'bg-[#0b1015] text-slate-300 border-white/15 hover:text-white'
+              }`}
+            >
+              Auto Cycle: {autoCycle ? 'On' : 'Off'}
+            </button>
+          </div>
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-[#0b1015] border border-white/10">
+            {(['dawn', 'day', 'sunset', 'night'] as TimeOfDayMode[]).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => onTimeOfDayChange(mode)}
+                className={`min-h-[34px] rounded-md text-[11px] font-semibold capitalize transition-colors cursor-pointer ${
+                  timeOfDay === mode
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
+
+          <span className="text-xs font-medium text-slate-300">Weather</span>
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-[#0b1015] border border-white/10">
+            {(['clear', 'overcast', 'fog', 'rain'] as WeatherMode[]).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => onWeatherChange(mode)}
+                className={`min-h-[34px] rounded-md text-[11px] font-semibold capitalize transition-colors cursor-pointer ${
+                  weather === mode
+                    ? 'bg-sky-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
           </div>
         </div>
 

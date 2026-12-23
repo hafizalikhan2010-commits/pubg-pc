@@ -3,6 +3,7 @@ import {
   PLAYER_PHYSICS,
   TEST_ARENA_OBSTACLES,
   WORLD_CONFIG,
+  WORLD_DOORS,
   buildHeightfieldData,
   getGroundHeightAt,
 } from './worldConfig.ts';
@@ -39,8 +40,8 @@ export function eulerYXToQuat(rotY: number, rotX = 0): { x: number; y: number; z
 }
 
 /**
- * Populates a Rapier world with the deterministic Suncrest terrain heightfield
- * and all static test-arena obstacles. Used identically on server and client.
+ * Populates a Rapier world with the deterministic Suncrest Island terrain heightfield
+ * and all static obstacles/buildings. Used identically on server and client.
  */
 export function populateStaticPhysicsWorld(RAPIER: RapierModule, world: RAPIER_NS.World): void {
   const hf = buildHeightfieldData();
@@ -70,6 +71,26 @@ export function populateStaticPhysicsWorld(RAPIER: RapierModule, world: RAPIER_N
     desc.setFriction(0.8);
     world.createCollider(desc);
   }
+}
+
+/**
+ * Creates toggleable colliders for every hinged building door so closed doors block
+ * movement & bullets while open doors allow free entry.
+ */
+export function createDoorColliders(
+  RAPIER: RapierModule,
+  world: RAPIER_NS.World
+): Map<string, RAPIER_NS.Collider> {
+  const map = new Map<string, RAPIER_NS.Collider>();
+  for (const d of WORLD_DOORS) {
+    const desc = RAPIER.ColliderDesc.cuboid(d.width * 0.5, d.height * 0.5, d.thickness * 0.5);
+    desc.setTranslation(d.centerX, d.hingeY + d.height * 0.5, d.centerZ);
+    desc.setRotation(eulerYXToQuat(d.closedRotY, 0));
+    desc.setFriction(0.7);
+    const col = world.createCollider(desc);
+    map.set(d.id, col);
+  }
+  return map;
 }
 
 export function createCharacterActor(
